@@ -265,8 +265,14 @@ bool LegacyBlockChainWriter::export_blockchain2(const std::string &index_file_na
 		Hash bid{};
 		BinaryArray block_data;
 		RawBlock raw_block;
-		if (!block_chain.get_chain(ha, &bid) || !block_chain.get_block(bid, &block_data, &raw_block))
+		if (!block_chain.get_chain(ha, &bid))
+			throw std::runtime_error("block_chain.get_chain failed");
+		if (!block_chain.get_block(bid, &block_data, &raw_block)) {
+			if (block_chain.is_block_pruned(bid))
+				throw std::runtime_error("Block at height " + std::to_string(ha) +
+				                         " is pruned (stored without signatures), export blocks from a full node");
 			throw std::runtime_error("block_chain.get_block failed");
+		}
 		writer.write_block(raw_block);
 		if (ha % 10000 == 0)
 			std::cout << "Exporting block " << ha << "/" << block_chain.get_tip_height() << std::endl;

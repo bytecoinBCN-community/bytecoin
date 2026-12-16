@@ -388,6 +388,15 @@ void Node::P2PProtocolBytecoin::on_msg_notify_request_objects(p2p::GetObjects::R
 			msg.blocks.push_back(std::move(raw_block));
 			continue;
 		}
+		if (m_node->m_block_chain.is_block_pruned(bid)) {
+			// Peer syncs below last hard checkpoint and we have only blocks without signatures.
+			// Replying with missed_ids makes peers ban us ("Stray Transaction Returned"). Disconnecting
+			// makes unpatched peers reconnect immediately and request chain again (measured 552 times in
+			// 4 minutes). So we do not reply: peer's download timer disconnects us without ban after
+			// download_block_timeout and it downloads this block from other nodes.
+			m_node->m_log(logging::TRACE) << "Requested pruned block " << bid << ", not replying to " << get_address();
+			return;
+		}
 		msg.missed_ids.push_back(bid);
 	}
 	for (const auto &tid : req.txs) {

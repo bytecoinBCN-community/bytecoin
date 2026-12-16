@@ -38,6 +38,8 @@ Options:
   --import-blocks=<folder-path>          Perform import of blockchain from specified folder as blocks.bin and blockindexes.bin, then exit.
   --export-blocks=<folder-path>          Perform hot export of blockchain into specified folder as blocks.bin and blockindexes.bin, then exit. This overwrites existing files.
   --archive                              Work as an archive node [default: off].
+  --prune-below-checkpoint               Keep main chain blocks below last hard checkpoint without ring signatures [default: off].
+  --prune-blockchain                     Prune signatures below last hard checkpoint in existing database now, then exit.
   --paranoid-checks                      Perform consensus checks for blocks in checkpoints range (very slow sync))";
 
 int main(int argc, const char *argv[]) try {
@@ -112,6 +114,7 @@ int main(int argc, const char *argv[]) try {
 	std::string import_blocks;
 	if (const char *pa = cmd.get("--import-blocks"))
 		import_blocks = platform::normalize_folder(pa);
+	const bool prune_blockchain = cmd.get_bool("--prune-blockchain");
 	if (cmd.show_errors())
 		return api::BYTECOIND_WRONG_ARGS;
 
@@ -124,6 +127,26 @@ int main(int argc, const char *argv[]) try {
 	if (!import_blocks.empty()) {
 		LegacyBlockChainReader::import_blockchain2(import_blocks + "/" + config.block_indexes_file_name,
 		    import_blocks + "/" + config.blocks_file_name, &block_chain);
+		return 0;
+	}
+	if (prune_blockchain) {
+		const Height checkpoint_height = currency.last_hard_checkpoint().height;
+		if (block_chain.get_tip_height() < checkpoint_height) {
+			std::cout << "Blockchain height " << block_chain.get_tip_height() << " is below last hard checkpoint "
+			          << checkpoint_height << ", nothing can be pruned yet" << std::endl;
+			return 0;
+		}
+		std::cout << "Pruning signatures below height " << checkpoint_height << ", already pruned up to "
+		          << block_chain.get_pruned_height() << std::endl;
+		while (block_chain.prune_blocks(config.prune_blocks_per_commit) != 0) {
+			block_chain.db_commit();
+			std::cout << "Pruned up to height " << block_chain.get_pruned_height() << std::endl;
+		}
+		block_chain.db_commit();
+		std::cout << "Finished. Database file does not shrink by itself, make compact copy with" << std::endl
+		          << "  bytecoind --backup-blockchain=<folder>" << std::endl
+		          << "then replace blockchain folder with <folder>/blockchain and run with --prune-below-checkpoint"
+		          << std::endl;
 		return 0;
 	}
 	//	block_chain.test_undo_everything(1790000);

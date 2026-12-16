@@ -592,6 +592,7 @@ bool WalletState::parse_raw_transaction(bool is_base, api::Transaction *ptx,
 			if (transfer.address.empty())
 				transfer.address = m_currency.account_address_as_string(address);
 			transfer.message += TransactionBuilder::decrypt_message_chunk(em.message, output_shared_secret);
+			our_outputs = true;  // message-only transfer must be kept too
 			continue;
 		}
 		if (!our_inputs)

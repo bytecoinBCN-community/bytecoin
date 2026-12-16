@@ -83,9 +83,11 @@ DBlmdb::DBlmdb(OpenMode open_mode, const std::string &full_path, uint64_t max_tx
 	//	std::cout << "lmdb libversion=" << mdb_version(nullptr, nullptr, nullptr) << std::endl;
 	create_folders_if_necessary(full_path);
 	lmdb_check(::mdb_env_open(db_env.handle, platform::expand_path(full_path).c_str(),
-	               MDB_NOMETASYNC | (open_mode == O_READ_EXISTING ? MDB_RDONLY : 0), 0644),
+	               MDB_NOMETASYNC | MDB_NORDAHEAD | (open_mode == O_READ_EXISTING ? MDB_RDONLY : 0), 0644),
 	    "Failed to open database " + full_path + " in mdb_env_open ");
 	// MDB_NOMETASYNC - We agree to trade chance of losing 1 last transaction for 2x performance boost
+	// MDB_NORDAHEAD - database (40+ GB) is much larger than RAM of typical node, OS readahead on random
+	// page faults evicts useful pages (measured 23 GB read per 21 MB copied with readahead on)
 	resize_and_begin_tx();
 	db_dbi = std::make_unique<lmdb::Dbi>(*db_txn);
 }

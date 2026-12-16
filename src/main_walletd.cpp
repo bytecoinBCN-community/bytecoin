@@ -33,10 +33,12 @@ Usage:
 
 Creating wallets:
   --create-wallet                       Create wallet file with existing BIP39 mnemonic read as a line from stdin.
-  --wallet-type=<type>                  Possible values are 'amethyst', 'legacy', 'hardware' [default: 'amethyst'].
+  --wallet-type=<type>                  Possible values are 'amethyst', 'legacy', 'hardware', 'escrow' [default: 'amethyst'].
   --creation-timestamp=<t>              Set wallet creation timestamp (unix timestamp or 'now') [default: 0].
   --address-count=<c>                   Immediately generate number of addresses [default: 1].
-  --import-keys                         Import keys read as a line from stdin (only for 'legacy' wallet type).
+  --import-keys                         Import keys read as a line from stdin (only for 'legacy' and 'escrow' wallet types).
+                                        'escrow' (bcn-p2p): view_seed+spend_secret (128 hex) for a full escrow wallet,
+                                        view_seed+sH+proof (256 hex) for a view-only one; see bcn-escrow tool.
 
 Modifying wallets:
   --set-password                        Read new password as a line from stdin (twice) and re-encrypt wallet file, then exit.
@@ -53,6 +55,11 @@ Running with selected wallet:
   --secrets-via-api                     Allow getting secrets using 'get_wallet_info' json RPC method.
   --launch-after-command                Launch daemon in case of using --create-wallet, --set-password, and --import-view-key flags.
   --walletd-bind-address=<ip:port>      IP and port for walletd RPC API [default: 127.0.0.1:8070].
+  --message-min-fee=<atomic>            Minimum total fee of a transaction with an encrypted message [default: 10000000000 = 100 BCN].
+  --message-max-size=<bytes>            Maximum length of one encrypted message [default: 4096].
+  --hidden-record-fee=<atomic>          Minimum fee per hidden-layer record (extra tag 0x48) [default: 5000000000 = 50 BCN].
+  --hidden-record-bytes=<bytes>         Record size covered by --hidden-record-fee [default: 2048].
+  --hidden-record-fee-per-kb=<atomic>   Fee per further started KB of a hidden-layer record [default: 2500000000 = 25 BCN].
   --data-folder=<folder-path>           Folder for wallet cache, blockchain, logs and peer DB [default: %appdata%/bytecoin].
   --bytecoind-remote-address=<address>  Connect to remote bytecoind suppressing running built-in daemon.
                                         Use <ip:port> or http://<ip:port> format to connect to a daemon via HTTP.
@@ -239,13 +246,16 @@ std::unique_ptr<Wallet> create_wallet(const Currency &currency, logging::ILogger
 	std::string wallet_type = "amethyst";
 	if (const char *pa = cmd.get("--wallet-type")) {
 		wallet_type = pa;
-		if (wallet_type != "amethyst" && wallet_type != "legacy" && wallet_type != "hardware")
+		if (wallet_type != "amethyst" && wallet_type != "legacy" && wallet_type != "hardware" &&
+		    wallet_type != "escrow")
 			wrong_args("Command line option --wallet-type has wrong value '" + wallet_type +
-			           "', should be 'amethyst', 'legacy' or 'hardware'");
+			           "', should be 'amethyst', 'legacy', 'hardware' or 'escrow'");
 	}
 	const bool import_keys = cmd.get_bool("--import-keys");
-	if (import_keys && wallet_type != "legacy")
-		wrong_args("Command line option --import-keys can only be used with --wallet-type=legacy");
+	if (import_keys && wallet_type != "legacy" && wallet_type != "escrow")
+		wrong_args("Command line option --import-keys can only be used with --wallet-type=legacy or escrow");
+	if (!import_keys && wallet_type == "escrow")
+		wrong_args("Command line option --wallet-type=escrow requires --import-keys");
 	size_t address_count = 0;
 	if (const char *pa = cmd.get("--address-count")) {
 		if (wallet_type == "legacy")
@@ -293,6 +303,11 @@ std::unique_ptr<Wallet> create_wallet(const Currency &currency, logging::ILogger
 	} else if (wallet_type == "legacy") {
 		wallet = std::make_unique<WalletLegacy>(
 		    currency, log, wallet_file, new_password, import_keys_value, creation_timestamp);
+	} else if (wallet_type == "escrow") {
+		const EscrowKeys escrow_keys = EscrowKeys::from_hex(boost::algorithm::trim_copy(import_keys_value));
+		wallet                       = std::make_unique<WalletHDsqlite>(
+            currency, log, wallet_file, new_password, escrow_keys, creation_timestamp);
+		wallet->create_look_ahead_records(address_count);
 	}
 	std::cout << "Successfully created wallet with first address "
 	          << currency.account_address_as_string(wallet->get_first_address()) << std::endl;

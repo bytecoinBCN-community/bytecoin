@@ -9,6 +9,15 @@
 
 namespace cn {
 
+// bcn-p2p escrow: Amethyst wallet whose spend secret is split between trade parties (see bcn-p2p/SPEC.md)
+struct EscrowKeys {
+	Hash view_seed;               // shared by all parties
+	SecretKey spend_secret_key;   // full escrow wallet; zero for view-only
+	PublicKey sH;                 // view-only: s*H computed from share commitments
+	Signature sH_proof;           // view-only: joint proof of knowledge of s (check_proof_H)
+	static EscrowKeys from_hex(const std::string &hex);  // 128 hex (full) or 256 hex (view-only)
+};
+
 class WalletHDsqlite : public WalletHDBase {
 	std::string m_path;
 	platform::sqlite::Dbi m_db_dbi;
@@ -43,6 +52,8 @@ public:
 	WalletHDsqlite(const Currency &currency, logging::ILogger &log, const std::string &path,
 	    const std::string &password, const std::string &mnemonic, Timestamp creation_timestamp,
 	    const std::string &mnemonic_password, bool hardware_wallet);
+	WalletHDsqlite(const Currency &currency, logging::ILogger &log, const std::string &path,
+	    const std::string &password, const EscrowKeys &escrow_keys, Timestamp creation_timestamp);
 	hardware::Proxy *get_hw() const override { return m_hw.get(); }
 	void import_view_key() override;
 	bool is_view_only() const override { return m_hw ? false : WalletHDBase::is_view_only(); }

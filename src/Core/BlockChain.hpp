@@ -95,6 +95,17 @@ public:
 	bool get_transaction(
 	    const Hash &tid, BinaryArray *binary_tx, Height *block_height, Hash *block_hash, size_t *index_in_block) const;
 	bool has_transaction(const Hash &tid) const;
+
+	// Pruned storage. Main chain blocks below the last hard checkpoint can be stored without ring signatures
+	// (--prune-below-checkpoint, --prune-blockchain). get_block() and get_transaction() return false for
+	// pruned blocks and transactions, the methods below work for both full and pruned ones.
+	bool is_block_pruned(const Hash &bid) const;
+	bool get_block_prefixes(const Hash &bid, BlockTemplate *header, std::vector<TransactionPrefix> *transactions,
+	    std::vector<size_t> *binary_sizes) const;  // binary_sizes are sizes of full transactions, with signatures
+	bool get_transaction_prefix(const Hash &tid, TransactionPrefix *tx, size_t *binary_size, Height *block_height,
+	    Hash *block_hash, size_t *index_in_block) const;
+	Height get_pruned_height() const;       // main chain blocks 1..result are pruned, 0 if nothing is pruned
+	size_t prune_blocks(size_t max_count);  // returns number of heights processed, call db_commit() after
 	// Modify blockchain state. bytecoin header does not contain enough info for consensus calcs, so we cannot have
 	// header chain without block chain
 	bool add_block(const PreparedBlock &pb, api::BlockHeader *info, bool just_mined, const std::string &source_address);
@@ -175,6 +186,7 @@ private:
 	api::BlockHeader read_header(const Hash &bid, Height hint = 0) const;
 
 	void store_block(const Hash &bid, const BinaryArray &block_data);
+	bool prune_block(Height height);  // false if block at height is already pruned
 
 	// bid->header, header is stored in DB only if previous block is stored
 	void store_header(const Hash &bid, const api::BlockHeader &header);

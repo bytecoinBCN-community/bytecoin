@@ -94,6 +94,8 @@ public:
 	    Amount total_amount, size_t total_outputs, Amount fee_per_byte, std::string optimization_level, Amount *change,
 	    Amount *receiver_fee);
 	const std::vector<Amount> &get_ra_amounts() const { return m_ra_amounts; }
+	Amount m_min_fee    = 0;  // p3: total fee is never below this (minimum fee for transactions with messages)
+	size_t m_extra_size = 0;  // p3: bytes not counted by get_maximum_tx_size_amethyst (messages, caller extra)
 };
 
 }  // namespace cn

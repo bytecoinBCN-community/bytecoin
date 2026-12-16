@@ -1073,18 +1073,11 @@ api::cnd::SyncBlocks::RawBlockCompact BlockChainState::fill_sync_block_compact(c
 	api::cnd::SyncBlocks::RawBlockCompact res_block;
 	invariant(get_header(bid, &res_block.header), "Block header must be there");
 
-	RawBlock rb;
-	invariant(get_block(bid, &rb), "Block must be there, but it is not there");
-	Block block(rb);
-	res_block.base_transaction   = block.header.base_transaction;
-	res_block.transaction_hashes = block.header.transaction_hashes;
-	res_block.transaction_sizes.resize(block.transactions.size());
-	res_block.raw_transactions.resize(block.transactions.size());
-
-	for (size_t tx_index = 0; tx_index != block.transactions.size(); ++tx_index) {
-		res_block.transaction_sizes.at(tx_index) = rb.transactions.at(tx_index).size();
-		res_block.raw_transactions.at(tx_index)  = std::move(block.transactions.at(tx_index));
-	}
+	BlockTemplate header;
+	invariant(get_block_prefixes(bid, &header, &res_block.raw_transactions, &res_block.transaction_sizes),
+	    "Block must be there, but it is not there");
+	res_block.base_transaction   = std::move(header.base_transaction);
+	res_block.transaction_hashes = std::move(header.transaction_hashes);
 	invariant(read_block_output_stack_indexes(bid, &res_block.output_stack_indexes),
 	    "Invariant dead - bid is in chain but blockchain has no block indexes");
 	return res_block;

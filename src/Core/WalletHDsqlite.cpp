@@ -153,6 +153,51 @@ WalletHDsqlite::WalletHDsqlite(const Currency &currency, logging::ILogger &log, 
 	commit();
 }
 
+EscrowKeys EscrowKeys::from_hex(const std::string &hex) {
+	EscrowKeys k;
+	if (hex.size() != 128 && hex.size() != 256)
+		throw Wallet::Exception(api::WALLETD_WRONG_ARGS,
+		    "Escrow keys must be 128 hex (view_seed + spend secret) or 256 hex (view_seed + sH + proof)");
+	if (!pod_from_hex(hex.substr(0, 64), &k.view_seed) || k.view_seed == Hash{})
+		throw Wallet::Exception(api::WALLETD_WRONG_ARGS, "Escrow keys - invalid view_seed");
+	if (hex.size() == 128) {
+		PublicKey tmp;
+		if (!pod_from_hex(hex.substr(64, 64), &k.spend_secret_key) || k.spend_secret_key == SecretKey{} ||
+		    !secret_key_to_public_key(k.spend_secret_key, &tmp))
+			throw Wallet::Exception(api::WALLETD_WRONG_ARGS, "Escrow keys - invalid spend secret");
+		return k;
+	}
+	if (!pod_from_hex(hex.substr(64, 64), &k.sH) || !key_in_main_subgroup(k.sH))
+		throw Wallet::Exception(api::WALLETD_WRONG_ARGS, "Escrow keys - invalid sH");
+	if (!pod_from_hex(hex.substr(128, 64), &k.sH_proof.c) || !pod_from_hex(hex.substr(192, 64), &k.sH_proof.r))
+		throw Wallet::Exception(api::WALLETD_WRONG_ARGS, "Escrow keys - invalid sH proof encoding");
+	if (!check_proof_H(k.sH, k.sH_proof))
+		throw Wallet::Exception(api::WALLETD_WRONG_ARGS, "Escrow keys - sH proof does not verify");
+	return k;
+}
+
+WalletHDsqlite::WalletHDsqlite(const Currency &currency, logging::ILogger &log, const std::string &path,
+    const std::string &password, const EscrowKeys &escrow_keys, Timestamp creation_timestamp)
+    : WalletHDsqlite(currency, log, path, password, std::string{}, creation_timestamp, std::string{}, false) {
+	put("version", current_version, true);
+	put("coinname", CRYPTONOTE_NAME, true);
+	put("view_seed", escrow_keys.view_seed.as_binary_array(), true);
+	if (escrow_keys.spend_secret_key != SecretKey{}) {
+		put("escrow_spend_key", seria::to_binary(escrow_keys.spend_secret_key), true);
+	} else {  // ordinary view-only layout, loadable by stock walletd
+		put("sH", escrow_keys.sH.as_binary_array(), true);
+		put("view_secrets_signature", seria::to_binary(escrow_keys.sH_proof), true);
+	}
+	put(ADDRESS_COUNT_PREFIX, seria::to_binary(1U), true);
+	on_first_output_found(creation_timestamp);
+	try {
+		load();
+	} catch (const std::exception &) {
+		std::throw_with_nested(Exception{api::WALLET_FILE_DECRYPT_ERROR, "Escrow keys rejected"});
+	}
+	commit();
+}
+
 void WalletHDsqlite::load() {
 	std::string version;
 	if (!get("version", version)) {
@@ -191,10 +236,17 @@ void WalletHDsqlite::load() {
 				invariant(get("view_key_audit", ba), "Wallet corrupted - no audit key base");
 				seria::from_binary(m_audit_key_base.secret_key, ba);
 			}
-			invariant(get("sH", ba), "Wallet corrupted - no sH key");
-			seria::from_binary(m_sH, ba);
-			invariant(get("view_secrets_signature", ba), "Wallet audit secrets are corrupted");
-			seria::from_binary(m_view_secrets_signature, ba);
+			if (get("escrow_spend_key", ba)) {  // bcn-p2p escrow wallet with combined spend secret
+				invariant(m_view_seed != Hash{}, "Wallet corrupted - escrow wallet without view seed");
+				seria::from_binary(m_spend_secret_key, ba);
+				m_sH                     = to_bytes(crypto::H * m_spend_secret_key);
+				m_view_secrets_signature = generate_proof_H(m_spend_secret_key);
+			} else {
+				invariant(get("sH", ba), "Wallet corrupted - no sH key");
+				seria::from_binary(m_sH, ba);
+				invariant(get("view_secrets_signature", ba), "Wallet audit secrets are corrupted");
+				seria::from_binary(m_view_secrets_signature, ba);
+			}
 		}
 		derive_secrets(mnemonic, mnemonic_password);
 	}

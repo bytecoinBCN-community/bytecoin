@@ -3,6 +3,7 @@
 
 #include "BlockChain.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include "Config.hpp"
 #include "CryptoNoteTools.hpp"
@@ -25,6 +26,8 @@ const std::string BlockChain::version_current = "8";
 // We use suffixes so all keys related to the same block are close to each other in DB
 static const std::string BLOCK_PREFIX             = "b";
 static const std::string BLOCK_SUFFIX             = "b";
+static const std::string PRUNED_BLOCK_SUFFIX      = "p";  // block without ring signatures, see PrunedBlock
+static const std::string PRUNED_HEIGHT_KEY        = "$pruned_height";
 static const std::string HEADER_PREFIX            = "b";
 static const std::string HEADER_SUFFIX            = "h";
 static const std::string TRANSACTION_PREFIX       = "t";
@@ -162,6 +165,8 @@ BlockChain::BlockChain(logging::ILogger &log, const Config &config, const Curren
 void BlockChain::db_commit() {
 	m_log(logging::INFO) << "BlockChain::db_commit started... tip_height=" << m_tip_height
 	                     << " m_header_cache.size=" << m_header_cache.size();
+	if (m_config.prune_below_checkpoint)
+		prune_blocks(m_config.prune_blocks_per_commit);
 	m_db.commit_db_txn();
 	m_header_cache.clear();  // Most simple cache policy ever
 	m_archive.db_commit();
@@ -458,6 +463,33 @@ void ser_members(APITransactionPos &v, ISeria &s) {
 }
 }  // namespace seria
 
+namespace cn {
+// Block stored without ring signatures. Only for main chain blocks below the last hard checkpoint,
+// where signatures are not checked anyway. Block header (with coinbase and transaction hashes) is kept as is.
+struct PrunedBlock {
+	BinaryArray block;                    // BlockTemplate, same bytes as RawBlock::block
+	std::vector<BinaryArray> prefixes;    // TransactionPrefix of each non-coinbase transaction
+	std::vector<size_t> binary_sizes;     // size of each full transaction, with signatures
+	std::vector<Hash> amethyst_sig_hashes;  // hash of signatures, for amethyst transactions only, in order
+};
+}  // namespace cn
+
+namespace seria {
+void ser_members(PrunedBlock &v, ISeria &s) {
+	seria_kv("block", v.block, s);
+	seria_kv("prefixes", v.prefixes, s);
+	seria_kv("binary_sizes", v.binary_sizes, s);
+	seria_kv("amethyst_sig_hashes", v.amethyst_sig_hashes, s);
+}
+}  // namespace seria
+
+static std::string full_block_key(const Hash &bid) {
+	return BLOCK_PREFIX + platform::DB::to_binary_key(bid.data, sizeof(bid.data)) + BLOCK_SUFFIX;
+}
+static std::string pruned_block_key(const Hash &bid) {
+	return BLOCK_PREFIX + platform::DB::to_binary_key(bid.data, sizeof(bid.data)) + PRUNED_BLOCK_SUFFIX;
+}
+
 bool BlockChain::has_transaction(const Hash &tid) const {
 	DB::Value value;
 	auto txkey = TRANSACTION_PREFIX + DB::to_binary_key(tid.data, sizeof(tid.data));
@@ -474,8 +506,19 @@ bool BlockChain::get_transaction(
 	seria::from_binary(tpos, ba);
 	Hash bid = read_chain(tpos.height);
 	DB::Value block_val;
-	auto key = BLOCK_PREFIX + DB::to_binary_key(bid.data, sizeof(bid.data)) + BLOCK_SUFFIX;
-	invariant(m_db.get(key, block_val), "block must be there if transaction is there");
+	if (!m_db.get(full_block_key(bid), block_val)) {
+		// Pruned block. Offsets in tpos point into the former full block and are not used.
+		invariant(is_block_pruned(bid), "block must be there if transaction is there");
+		if (tpos.index != 0)
+			return false;  // Signatures were pruned, full transaction cannot be restored
+		BlockTemplate header;
+		invariant(get_block_prefixes(bid, &header, nullptr, nullptr), "");
+		*binary_tx      = seria::to_binary(header.base_transaction);  // coinbase has no signatures
+		*block_hash     = bid;
+		*block_height   = tpos.height;
+		*index_in_block = tpos.index;
+		return true;
+	}
 	invariant(tpos.offset + tpos.size <= block_val.size(), "Transaction offset corrupted");
 	*block_hash     = bid;
 	*block_height   = tpos.height;
@@ -555,10 +598,160 @@ bool BlockChain::get_block(const Hash &bid, RawBlock *raw_block) const { return 
 
 bool BlockChain::has_block(const Hash &bid) const {
 	platform::DB::Value ms;
-	auto key = BLOCK_PREFIX + DB::to_binary_key(bid.data, sizeof(bid.data)) + BLOCK_SUFFIX;
-	if (!m_db.get(key, ms))
+	if (m_db.get(full_block_key(bid), ms))
+		return true;
+	return is_block_pruned(bid);  // so that we never store again full block we have pruned
+}
+
+bool BlockChain::is_block_pruned(const Hash &bid) const {
+	platform::DB::Value ms;
+	return m_db.get(pruned_block_key(bid), ms);
+}
+
+bool BlockChain::get_block_prefixes(const Hash &bid, BlockTemplate *header,
+    std::vector<TransactionPrefix> *transactions, std::vector<size_t> *binary_sizes) const {
+	RawBlock raw_block;
+	if (get_block(bid, &raw_block)) {
+		Block block(raw_block);
+		if (header)
+			*header = std::move(block.header);
+		if (transactions) {
+			transactions->clear();
+			transactions->reserve(block.transactions.size());
+			for (auto &&tx : block.transactions)
+				transactions->push_back(std::move(static_cast<TransactionPrefix &>(tx)));
+		}
+		if (binary_sizes) {
+			binary_sizes->clear();
+			for (const auto &binary_tx : raw_block.transactions)
+				binary_sizes->push_back(binary_tx.size());
+		}
+		return true;
+	}
+	BinaryArray ba;
+	if (!m_db.get(pruned_block_key(bid), ba))
 		return false;
+	PrunedBlock pruned;
+	seria::from_binary(pruned, ba);
+	if (header)
+		seria::from_binary(*header, pruned.block);
+	if (transactions) {
+		transactions->clear();
+		transactions->resize(pruned.prefixes.size());
+		for (size_t i = 0; i != pruned.prefixes.size(); ++i)
+			seria::from_binary(transactions->at(i), pruned.prefixes.at(i));
+	}
+	if (binary_sizes)
+		*binary_sizes = std::move(pruned.binary_sizes);
 	return true;
+}
+
+bool BlockChain::get_transaction_prefix(const Hash &tid, TransactionPrefix *tx, size_t *binary_size,
+    Height *block_height, Hash *block_hash, size_t *index_in_block) const {
+	BinaryArray binary_tx;
+	if (get_transaction(tid, &binary_tx, block_height, block_hash, index_in_block)) {
+		Transaction full_tx;
+		seria::from_binary(full_tx, binary_tx);
+		*tx          = std::move(static_cast<TransactionPrefix &>(full_tx));
+		*binary_size = binary_tx.size();
+		return true;
+	}
+	auto txkey = TRANSACTION_PREFIX + DB::to_binary_key(tid.data, sizeof(tid.data));
+	BinaryArray ba;
+	if (!m_db.get(txkey, ba))
+		return false;
+	APITransactionPos tpos;
+	seria::from_binary(tpos, ba);
+	const Hash bid = read_chain(tpos.height);
+	invariant(tpos.index != 0, "coinbase transaction is always returned by get_transaction");
+	BlockTemplate header;
+	std::vector<TransactionPrefix> transactions;
+	std::vector<size_t> binary_sizes;
+	invariant(get_block_prefixes(bid, &header, &transactions, &binary_sizes), "block must be there");
+	invariant(tpos.index - 1 < transactions.size() && header.transaction_hashes.at(tpos.index - 1) == tid,
+	    "Transaction index corrupted");
+	*tx             = std::move(transactions.at(tpos.index - 1));
+	*binary_size    = binary_sizes.at(tpos.index - 1);
+	*block_height   = tpos.height;
+	*block_hash     = bid;
+	*index_in_block = tpos.index;
+	return true;
+}
+
+Height BlockChain::get_pruned_height() const {
+	BinaryArray ba;
+	if (!m_db.get(PRUNED_HEIGHT_KEY, ba))
+		return 0;
+	Height height = 0;
+	seria::from_binary(height, ba);
+	return height;
+}
+
+bool BlockChain::prune_block(Height height) {
+	const Hash bid = read_chain(height);
+	BinaryArray block_data;
+	if (!m_db.get(full_block_key(bid), block_data))
+		return false;
+	RawBlock raw_block;
+	seria::from_binary(raw_block, block_data);
+	BlockTemplate header;
+	seria::from_binary(header, raw_block.block);
+	invariant(header.transaction_hashes.size() == raw_block.transactions.size(), "");
+	PrunedBlock pruned;
+	pruned.prefixes.reserve(raw_block.transactions.size());
+	pruned.binary_sizes.reserve(raw_block.transactions.size());
+	for (size_t tx_index = 0; tx_index != raw_block.transactions.size(); ++tx_index) {
+		const BinaryArray &binary_tx = raw_block.transactions.at(tx_index);
+		Transaction tx;
+		seria::from_binary(tx, binary_tx);
+		invariant(get_transaction_hash(tx) == header.transaction_hashes.at(tx_index), "Transaction hash mismatch");
+		// Binary transaction is binary prefix followed by binary signatures
+		const BinaryArray binary_sigs = seria::to_binary(tx.signatures, static_cast<const TransactionPrefix &>(tx));
+		const auto prefix_size        = binary_tx.size() - binary_sigs.size();
+		invariant(binary_sigs.size() <= binary_tx.size() &&
+		              std::equal(binary_sigs.begin(), binary_sigs.end(), binary_tx.begin() + prefix_size),
+		    "Transaction signatures are not at the end of transaction");
+		BinaryArray prefix(binary_tx.begin(), binary_tx.begin() + prefix_size);
+		TransactionPrefix check_prefix;
+		seria::from_binary(check_prefix, prefix);  // throws if prefix boundary is wrong
+		if (tx.version >= m_currency.amethyst_transaction_version) {
+			// Amethyst transaction hash stays verifiable: hash(prefix_hash, sig_hash)
+			const Hash sig_hash = crypto::cn_fast_hash(binary_sigs.data(), binary_sigs.size());
+			const std::pair<Hash, Hash> ha{get_transaction_prefix_hash(check_prefix), sig_hash};
+			const BinaryArray ha_ba = seria::to_binary(ha);
+			invariant(crypto::cn_fast_hash(ha_ba.data(), ha_ba.size()) == header.transaction_hashes.at(tx_index),
+			    "Amethyst transaction hash cannot be restored from prefix and signatures hash");
+			pruned.amethyst_sig_hashes.push_back(sig_hash);
+		}
+		pruned.binary_sizes.push_back(binary_tx.size());
+		pruned.prefixes.push_back(std::move(prefix));
+	}
+	pruned.block = std::move(raw_block.block);
+	m_db.put(pruned_block_key(bid), seria::to_binary(pruned), false);
+	m_db.del(full_block_key(bid), true);
+	return true;
+}
+
+size_t BlockChain::prune_blocks(size_t max_count) {
+	const Height checkpoint_height = m_currency.last_hard_checkpoint().height;
+	// We prune only after we passed the checkpoint, so main chain below it can never be reorganized
+	if (m_tip_height == Height(-1) || m_tip_height < checkpoint_height || !m_internal_import_chain.empty())
+		return 0;
+	Height height = get_pruned_height();
+	size_t count  = 0;
+	size_t pruned = 0;
+	while (count < max_count && height + 1 < checkpoint_height) {
+		height += 1;  // Genesis is never pruned
+		if (prune_block(height))
+			pruned += 1;
+		count += 1;
+	}
+	if (count != 0) {
+		m_db.put(PRUNED_HEIGHT_KEY, seria::to_binary(height), false);
+		m_log(logging::INFO) << "Pruned signatures of " << pruned << " blocks, pruned height=" << height << "/"
+		                     << checkpoint_height - 1;
+	}
+	return count;
 }
 
 void BlockChain::store_header(const Hash &bid, const api::BlockHeader &header) {

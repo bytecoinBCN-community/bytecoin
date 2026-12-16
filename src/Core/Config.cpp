@@ -73,6 +73,7 @@ Config::Config(common::CommandLine &cmd)
     , paranoid_checks(cmd.get_bool("--paranoid-checks"))
     , trusted_public_key(P2P_STAT_TRUSTED_PUBLIC_KEY)
     , payment_queue_confirmations(720) {
+	prune_below_checkpoint = cmd.get_bool("--prune-below-checkpoint");
 	if (net == "test") {
 		network_id.data[0] += 1;
 		p2p_bind_port += 1000;
@@ -103,6 +104,16 @@ Config::Config(common::CommandLine &cmd)
 		ewrap(common::parse_ip_address_and_port(pa, &walletd_bind_ip, &walletd_bind_port),
 		    ConfigError("Command line option --walletd-bind-address has wrong format"));
 	}
+	if (const char *pa = cmd.get("--message-min-fee"))
+		message_min_fee = common::integer_cast<uint64_t>(pa);
+	if (const char *pa = cmd.get("--message-max-size"))
+		message_max_size = common::integer_cast<size_t>(pa);
+	if (const char *pa = cmd.get("--hidden-record-fee"))
+		hidden_record_fee = common::integer_cast<uint64_t>(pa);
+	if (const char *pa = cmd.get("--hidden-record-bytes"))
+		hidden_record_bytes = common::integer_cast<size_t>(pa);
+	if (const char *pa = cmd.get("--hidden-record-fee-per-kb"))
+		hidden_record_fee_per_kb = common::integer_cast<uint64_t>(pa);
 	if (const char *pa = cmd.get("--" CRYPTONOTE_NAME "d-authorization")) {
 		bytecoind_authorization         = common::base64::encode(BinaryArray(pa, pa + strlen(pa)));
 		bytecoind_authorization_private = bytecoind_authorization;
@@ -158,12 +169,17 @@ Config::Config(common::CommandLine &cmd)
 		exclusive_nodes = true;
 		priority_nodes  = exclusive_nodes_list;
 	}
-	if (seed_nodes.empty() && net != "test")
-		for (auto &&sn : net == "stage" ? SEED_NODES_STAGENET : SEED_NODES) {
+	if (seed_nodes.empty() && net != "test") {
+		// The two seed lists may differ in length, so they cannot share one ?: expression
+		const std::vector<const char *> default_seeds = net == "stage"
+		    ? std::vector<const char *>(std::begin(SEED_NODES_STAGENET), std::end(SEED_NODES_STAGENET))
+		    : std::vector<const char *>(std::begin(SEED_NODES), std::end(SEED_NODES));
+		for (auto &&sn : default_seeds) {
 			NetworkAddress addr;
 			common::parse_ip_address_and_port(sn, &addr.ip, &addr.port);
 			seed_nodes.push_back(addr);
 		}
+	}
 	std::sort(seed_nodes.begin(), seed_nodes.end());
 	std::sort(priority_nodes.begin(), priority_nodes.end());
 

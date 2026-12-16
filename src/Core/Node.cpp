@@ -532,32 +532,33 @@ bool Node::on_sync_blocks(http::Client *, http::RequestBody &&http_request, json
 		invariant(
 		    m_block_chain.get_header(bhash, &res_block.header), "Block header must be there, but it is not there");
 
-		RawBlock rb;
-		invariant(m_block_chain.get_block(bhash, &rb), "Block must be there, but it is not there");
-		Block block(rb);
-		res_block.transactions.resize(block.transactions.size() + 1);
-		res_block.transactions.at(0).hash = get_transaction_hash(block.header.base_transaction);
-		res_block.transactions.at(0).size = seria::binary_size(block.header.base_transaction);
+		BlockTemplate block_header;
+		std::vector<TransactionPrefix> transactions;
+		std::vector<size_t> binary_sizes;  // works for pruned blocks too, wallets need prefixes only
+		invariant(m_block_chain.get_block_prefixes(bhash, &block_header, &transactions, &binary_sizes),
+		    "Block must be there, but it is not there");
+		res_block.transactions.resize(transactions.size() + 1);
+		res_block.transactions.at(0).hash = get_transaction_hash(block_header.base_transaction);
+		res_block.transactions.at(0).size = seria::binary_size(block_header.base_transaction);
 		if (req.need_redundant_data) {
-			fill_transaction_info(block.header.base_transaction, &res_block.transactions.at(0), nullptr);
+			fill_transaction_info(block_header.base_transaction, &res_block.transactions.at(0), nullptr);
 			res_block.transactions.at(0).block_height = res_block.header.height;
 			res_block.transactions.at(0).block_hash   = bhash;
 			res_block.transactions.at(0).coinbase     = true;
 			res_block.transactions.at(0).timestamp    = res_block.header.timestamp;
 		}
-		res_block.raw_header = std::move(block.header);
-		res_block.raw_transactions.reserve(block.transactions.size());
-		for (size_t tx_index = 0; tx_index != block.transactions.size(); ++tx_index) {
+		res_block.raw_header = std::move(block_header);
+		res_block.raw_transactions.reserve(transactions.size());
+		for (size_t tx_index = 0; tx_index != transactions.size(); ++tx_index) {
 			res_block.transactions.at(tx_index + 1).hash = res_block.raw_header.transaction_hashes.at(tx_index);
-			res_block.transactions.at(tx_index + 1).size = rb.transactions.at(tx_index).size();
+			res_block.transactions.at(tx_index + 1).size = binary_sizes.at(tx_index);
 			if (req.need_redundant_data) {
-				fill_transaction_info(
-				    block.transactions.at(tx_index), &res_block.transactions.at(tx_index + 1), nullptr);
+				fill_transaction_info(transactions.at(tx_index), &res_block.transactions.at(tx_index + 1), nullptr);
 				res_block.transactions.at(tx_index + 1).block_height = res_block.header.height;
 				res_block.transactions.at(tx_index + 1).block_hash   = bhash;
 				res_block.transactions.at(tx_index + 1).timestamp    = res_block.raw_header.timestamp;
 			}
-			res_block.raw_transactions.push_back(std::move(block.transactions.at(tx_index)));
+			res_block.raw_transactions.push_back(std::move(transactions.at(tx_index)));
 		}
 		invariant(m_block_chain.read_block_output_stack_indexes(bhash, &res_block.output_stack_indexes),
 		    "Invariant dead - bid is in chain but blockchain has no block indexes");
@@ -651,29 +652,31 @@ bool Node::on_get_raw_block(http::Client *, http::RequestBody &&, json_rpc::Requ
 		invariant(m_block_chain.get_chain(height_or_depth, &hash), "");  // after fix_height it must always succeed
 		invariant(m_block_chain.get_header(hash, &response.block.header), "");
 	}
-	RawBlock rb;
-	invariant(m_block_chain.get_block(response.block.header.hash, &rb), "Block must be there, but it is not there");
-	Block block(rb);
+	BlockTemplate block_header;
+	std::vector<TransactionPrefix> transactions;
+	std::vector<size_t> binary_sizes;  // works for pruned blocks too, raw_transactions are prefixes anyway
+	invariant(m_block_chain.get_block_prefixes(response.block.header.hash, &block_header, &transactions, &binary_sizes),
+	    "Block must be there, but it is not there");
 
 	api::RawBlock &b = response.block;
-	b.transactions.resize(block.transactions.size() + 1);
-	b.transactions.at(0).hash = get_transaction_hash(block.header.base_transaction);
-	b.transactions.at(0).size = seria::binary_size(block.header.base_transaction);
-	fill_transaction_info(block.header.base_transaction, &b.transactions.at(0), nullptr);
+	b.transactions.resize(transactions.size() + 1);
+	b.transactions.at(0).hash = get_transaction_hash(block_header.base_transaction);
+	b.transactions.at(0).size = seria::binary_size(block_header.base_transaction);
+	fill_transaction_info(block_header.base_transaction, &b.transactions.at(0), nullptr);
 	b.transactions.at(0).block_height = b.header.height;
 	b.transactions.at(0).block_hash   = b.header.hash;
 	b.transactions.at(0).coinbase     = true;
-	b.transactions.at(0).timestamp    = block.header.timestamp;
-	b.raw_header                      = std::move(block.header);
-	b.raw_transactions.reserve(block.transactions.size());
-	for (size_t tx_index = 0; tx_index != block.transactions.size(); ++tx_index) {
+	b.transactions.at(0).timestamp    = block_header.timestamp;
+	b.raw_header                      = std::move(block_header);
+	b.raw_transactions.reserve(transactions.size());
+	for (size_t tx_index = 0; tx_index != transactions.size(); ++tx_index) {
 		b.transactions.at(tx_index + 1).hash = b.raw_header.transaction_hashes.at(tx_index);
-		b.transactions.at(tx_index + 1).size = rb.transactions.at(tx_index).size();
-		fill_transaction_info(block.transactions.at(tx_index), &b.transactions.at(tx_index + 1), nullptr);
+		b.transactions.at(tx_index + 1).size = binary_sizes.at(tx_index);
+		fill_transaction_info(transactions.at(tx_index), &b.transactions.at(tx_index + 1), nullptr);
 		b.transactions.at(tx_index + 1).block_height = b.header.height;
 		b.transactions.at(tx_index + 1).block_hash   = b.header.hash;
 		b.transactions.at(tx_index + 1).timestamp    = b.raw_header.timestamp;
-		b.raw_transactions.push_back(std::move(block.transactions.at(tx_index)));
+		b.raw_transactions.push_back(std::move(transactions.at(tx_index)));
 	}
 	m_block_chain.read_block_output_stack_indexes(response.block.header.hash, &b.output_stack_indexes);
 	// If block not in main chain - stack indexes will be empty
@@ -725,6 +728,25 @@ bool Node::on_get_raw_transaction(http::Client *, http::RequestBody &&, json_rpc
 		res.signatures           = tx.signatures;
 		return true;
 	}
+	size_t binary_size = 0;
+	if (m_block_chain.get_transaction_prefix(req.hash, &res.raw_transaction, &binary_size,
+	        &res.transaction.block_height, &res.transaction.block_hash, &index_in_block)) {
+		// Transaction from pruned block, signatures are not stored, res.signatures stays empty
+		api::BlockHeader bh;
+		invariant(m_block_chain.get_header(res.transaction.block_hash, &bh, res.transaction.block_height), "");
+		res.transaction.timestamp = bh.timestamp;
+		res.transaction.size      = binary_size;
+		fill_transaction_info(res.raw_transaction, &res.transaction, &res.mixed_outputs);
+		for (const auto &outputs : res.mixed_outputs) {
+			res.mixed_public_keys.push_back(std::vector<PublicKey>{});
+			for (const auto &output : outputs)
+				res.mixed_public_keys.back().push_back(output.public_key);
+		}
+		res.transaction.coinbase = (index_in_block == 0);
+		res.transaction.hash     = req.hash;
+		res.transaction.fee      = get_tx_fee(res.raw_transaction);
+		return true;
+	}
 	throw api::ErrorHash(
 	    "Transaction not found in main chain or memory pool. You cannot get transactions from side chains with this method.",
 	    req.hash);
@@ -770,19 +792,19 @@ bool Node::on_send_transaction(http::Client *, http::RequestBody &&, json_rpc::R
 }
 
 void Node::check_sendproof(const SendproofLegacy &sp, api::cnd::CheckSendproof::Response &response) const {
-	BinaryArray binary_tx;
-	Height height = 0;
+	TransactionPrefix tx;  // proofs need prefix only, so they work for pruned blocks too
+	size_t binary_size = 0;
+	Height height      = 0;
 	Hash block_hash;
 	size_t index_in_block = 0;
-	if (!m_block_chain.get_transaction(sp.transaction_hash, &binary_tx, &height, &block_hash, &index_in_block)) {
+	if (!m_block_chain.get_transaction_prefix(
+	        sp.transaction_hash, &tx, &binary_size, &height, &block_hash, &index_in_block)) {
 		throw api::cnd::CheckSendproof::Error(
 		    api::cnd::CheckSendproof::PROOF_NOT_IN_MAIN_CHAIN, "Transaction is not in main chain", sp.transaction_hash);
 	}
 	response.transaction_hash = sp.transaction_hash;
 	response.depth            = api::HeightOrDepth(height) - api::HeightOrDepth(m_block_chain.get_tip_height()) - 1;
 	response.message          = sp.message;
-	Transaction tx;
-	seria::from_binary(tx, binary_tx);
 	const Hash message_hash = crypto::cn_fast_hash(sp.message.data(), sp.message.size());
 	if (tx.version >= m_block_chain.get_currency().amethyst_transaction_version)
 		throw api::cnd::CheckSendproof::Error(api::cnd::CheckSendproof::PROOF_WRONG_SIGNATURE,
@@ -845,19 +867,19 @@ void Node::check_sendproof(const BinaryArray &data_inside_base58, api::cnd::Chec
 		check_sendproof(spk, response);
 		return;
 	}
-	BinaryArray binary_tx;
-	Height height = 0;
+	TransactionPrefix tx;  // proofs need prefix only, so they work for pruned blocks too
+	size_t binary_size = 0;
+	Height height      = 0;
 	Hash block_hash;
 	size_t index_in_block = 0;
-	if (!m_block_chain.get_transaction(sp.transaction_hash, &binary_tx, &height, &block_hash, &index_in_block)) {
+	if (!m_block_chain.get_transaction_prefix(
+	        sp.transaction_hash, &tx, &binary_size, &height, &block_hash, &index_in_block)) {
 		throw api::cnd::CheckSendproof::Error(
 		    api::cnd::CheckSendproof::PROOF_NOT_IN_MAIN_CHAIN, "Transaction is not in main chain", sp.transaction_hash);
 	}
 	response.transaction_hash = sp.transaction_hash;
 	response.depth            = api::HeightOrDepth(height) - api::HeightOrDepth(m_block_chain.get_tip_height()) - 1;
 	response.message          = sp.message;
-	Transaction tx;
-	seria::from_binary(tx, binary_tx);
 	if (tx.inputs.empty() || tx.inputs.at(0).type() != typeid(InputKey))
 		throw api::cnd::CheckSendproof::Error(api::cnd::CheckSendproof::PROOF_FAILED_TO_PARSE,
 		    "Proof object invalid, because references coinbase transactions", sp.transaction_hash);

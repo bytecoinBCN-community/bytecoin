@@ -121,7 +121,7 @@ void TransactionBuilder::add_output(const AccountAddress &to, uint64_t amount) {
 }
 
 void TransactionBuilder::add_message(const AccountAddress &to, const std::string &message) {
-	//	m_message_descs.push_back(MessageDesc{to, message});
+	m_message_descs.push_back(MessageDesc{to, message});
 }
 
 static bool APIOutputLessStackIndex(const api::Output &a, const api::Output &b) {
@@ -422,7 +422,8 @@ void UnspentSelector::select_optimal_outputs(size_t max_transaction_size, size_t
 		    std::numeric_limits<Amount>::max() / tx_size / 2)  // *2 to take into account + dust_threshold :)
 			throw json_rpc::Error(json_rpc::INVALID_PARAMS,
 			    "'fee_per_byte' is too large for transaction of size " + common::to_string(tx_size));
-		Amount size_fee = fee_per_byte * tx_size;
+		// p3: bytes of encrypted messages and caller extra are paid too; m_min_fee is a policy floor (message fee)
+		Amount size_fee = std::max(fee_per_byte * (tx_size + m_extra_size), m_min_fee);
 		if (tx_size > max_transaction_size) {
 			fee = ((size_fee + dust_threshold - 1) / dust_threshold) * dust_threshold;
 			return_coins_to_index(&pretty_coins, &non_pretty_coins, &dust_coins);

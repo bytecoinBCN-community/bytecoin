@@ -17,6 +17,30 @@
 
 using namespace cn;
 
+// p4: minimum carrier fee for hidden-layer records (tag 0x48) in a valid extra; walks fields like extra::is_valid
+static Amount hidden_records_fee(const BinaryArray &extra, const Config &config) {
+	Amount fee = 0;
+	common::MemoryInputStream iss(extra.data(), extra.size());
+	while (!iss.empty()) {
+		int c = iss.read_byte();
+		if (c == extra::Padding::tag)
+			break;
+		if (c == extra::TransactionPublicKey::tag) {
+			PublicKey pk;
+			iss.read(pk.data, sizeof(pk.data));
+			continue;
+		}
+		auto size = iss.read_varint<size_t>();
+		BinaryArray field;
+		iss.read(field, size);
+		if (c == 0x48) {
+			size_t more = size > config.hidden_record_bytes ? size - config.hidden_record_bytes : 0;
+			fee += config.hidden_record_fee + config.hidden_record_fee_per_kb * ((more + 1023) / 1024);
+		}
+	}
+	return fee;
+}
+
 const WalletNode::HandlersMap WalletNode::m_jsonrpc_handlers = {
     {api::walletd::GetStatus::method(), json_rpc::make_member_method(&WalletNode::on_get_status)},
     {api::walletd::GetAddresses::method(), json_rpc::make_member_method(&WalletNode::on_get_addresses)},
@@ -518,11 +542,20 @@ bool WalletNode::on_create_transaction(http::Client *who, http::RequestBody &&ra
 	builder.m_transaction.unlock_block_or_timestamp = request.transaction.unlock_block_or_timestamp;
 	if (request.transaction.payment_id != Hash{})
 		extra::add_payment_id(builder.m_transaction.extra, request.transaction.payment_id);
+	if (!request.transaction.extra.empty()) {  // 0005: caller-supplied extra fields (e.g. hidden layer)
+		if (!extra::is_valid(request.transaction.extra))
+			throw json_rpc::Error(json_rpc::INVALID_PARAMS, "transaction.extra has wrong format");
+		builder.m_transaction.extra.insert(builder.m_transaction.extra.end(), request.transaction.extra.begin(),
+		    request.transaction.extra.end());
+	}
 
 	Amount sum_positive_transfers = 0;
 	std::map<AccountAddress, Amount> combined_outputs;
 	std::map<AccountAddress, std::string> combined_messages;
 	auto max_transaction_size = m_currency.get_recommended_max_transaction_size();
+	if (request.transaction.extra.size() >= max_transaction_size)  // 0005
+		throw json_rpc::Error(json_rpc::INVALID_PARAMS, "transaction.extra too big, will not fit into transaction.");
+	max_transaction_size -= request.transaction.extra.size();
 	for (const auto &tr : request.transaction.transfers) {
 		if (tr.amount < 0 || (tr.amount == 0 && tr.message.empty()))
 			throw json_rpc::Error(json_rpc::INVALID_PARAMS,
@@ -543,6 +576,10 @@ bool WalletNode::on_create_transaction(http::Client *who, http::RequestBody &&ra
 			if (!is_amethyst)
 				throw json_rpc::Error(
 				    json_rpc::INVALID_PARAMS, "You cannot send secret messages before amethyst upgrade");
+			if (tr.message.size() > m_config.message_max_size)  // p3 wallet policy
+				throw json_rpc::Error(json_rpc::INVALID_PARAMS,
+				    "Message is " + common::to_string(tr.message.size()) + " bytes, longer than " +
+				        common::to_string(m_config.message_max_size) + " allowed by walletd --message-max-size");
 			if (!combined_messages[addr].empty())
 				throw json_rpc::Error(json_rpc::INVALID_PARAMS,
 				    "Transaction with several encrypted messages to the same address is not supported.");
@@ -562,9 +599,11 @@ bool WalletNode::on_create_transaction(http::Client *who, http::RequestBody &&ra
 	}
 	if (combined_outputs.empty() && combined_messages.empty())
 		throw json_rpc::Error(json_rpc::INVALID_PARAMS, "Transaction without transfers not supported");
-	const std::string optimization = request.transaction.unlock_block_or_timestamp == 0
-	                                     ? request.optimization
-	                                     : "minimal";  // Do not lock excess coins :)
+	// Do not lock excess coins :) p3: messages also default to "minimal", or consolidation makes them 4x larger
+	const std::string optimization =
+	    request.transaction.unlock_block_or_timestamp != 0
+	        ? "minimal"
+	        : (request.optimization.empty() && !combined_messages.empty()) ? "minimal" : request.optimization;
 	Amount change       = 0;
 	Amount receiver_fee = 0;
 	std::vector<api::Output> unspents;
@@ -583,6 +622,11 @@ bool WalletNode::on_create_transaction(http::Client *who, http::RequestBody &&ra
 		    &unspents, &total_unspents, std::string{}, confirmed_height, sum_positive_transfers_2x);
 	}
 	UnspentSelector selector(m_log.get_logger(), m_currency, std::move(unspents));
+	// p3: fee also covers message and caller extra bytes; transactions with messages pay at least message_min_fee
+	selector.m_extra_size = m_currency.get_recommended_max_transaction_size() - max_transaction_size;
+	// p4: plus the carrier fee of every hidden-layer record in caller extra
+	selector.m_min_fee = (combined_messages.empty() ? 0 : m_config.message_min_fee) +
+	                     hidden_records_fee(request.transaction.extra, m_config);
 	// First we select just outputs with sum = 2x requires sum
 	try {
 		selector.select_optimal_outputs(max_transaction_size, good_anonymity, min_anonymity, sum_positive_transfers,
@@ -704,7 +748,8 @@ bool WalletNode::on_create_sendproof(http::Client *who, http::RequestBody &&raw_
 	check_wallet_open();
 	api::Transaction ptx;
 	if (!get_wallet_state().api_get_transaction(request.transaction_hash, true, nullptr, &ptx))
-		throw json_rpc::Error(json_rpc::INTERNAL_ERROR, "Created trsnsaction cannot be parsed");
+		throw json_rpc::Error(json_rpc::INTERNAL_ERROR,
+		    "Transaction not found in this wallet");  // p3: was misspelled "Created trsnsaction cannot be parsed"
 	if (!request.address.empty() && !request.addresses.empty())
 		throw json_rpc::Error(json_rpc::INVALID_PARAMS,
 		    "You cannot specify both 'address' and 'addresses'. Also, 'addresses' field is deprecated");

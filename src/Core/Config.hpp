@@ -71,6 +71,16 @@ public:
 	// This affects DB transaction size. TODO - sum size of blocks instead
 
 	std::string walletd_authorization;
+	// p3 wallet policy for encrypted messages (not consensus): minimum total fee of a transaction with a message,
+	// in atomic units (100 BCN by community decision of 30.11.2026), and maximum message length in bytes
+	uint64_t message_min_fee  = 10000000000;
+	size_t message_max_size   = 4096;
+	// p4 wallet policy for hidden-layer records (extra tag 0x48, see bytecoin-noble/hidden): the carrier pays
+	// hidden_record_fee per record up to hidden_record_bytes, plus hidden_record_fee_per_kb per further started KB
+	// (50 BCN and 25 BCN by community decision of 30.11.2026), the same rule hidden-layer nodes check
+	uint64_t hidden_record_fee        = 5000000000;
+	size_t hidden_record_bytes        = 2048;
+	uint64_t hidden_record_fee_per_kb = 2500000000;
 	uint16_t walletd_bind_port;
 	std::string walletd_bind_ip;
 
@@ -121,6 +131,8 @@ public:
 	std::vector<NetworkAddress> priority_nodes;
 	bool exclusive_nodes = false;  // if true, will connect to priority_nodes only
 	bool paranoid_checks = false;  // Check every byte of blockchain, even before last checkpoint
+	bool prune_below_checkpoint    = false;  // Store main chain blocks below last hard checkpoint without signatures
+	size_t prune_blocks_per_commit = 20000;  // How many blocks are pruned at most during each DB commit
 	PublicKey trusted_public_key{};
 
 	std::string data_folder;
