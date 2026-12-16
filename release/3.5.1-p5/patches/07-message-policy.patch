@@ -1,0 +1,115 @@
+diff -ruN a/src/Core/Config.cpp b/src/Core/Config.cpp
+--- a/src/Core/Config.cpp	2026-12-02 07:48:11.367362146 +0000
++++ b/src/Core/Config.cpp	2026-12-02 07:47:38.000000000 +0000
+@@ -104,6 +104,10 @@
+ 		ewrap(common::parse_ip_address_and_port(pa, &walletd_bind_ip, &walletd_bind_port),
+ 		    ConfigError("Command line option --walletd-bind-address has wrong format"));
+ 	}
++	if (const char *pa = cmd.get("--message-min-fee"))
++		message_min_fee = common::integer_cast<uint64_t>(pa);
++	if (const char *pa = cmd.get("--message-max-size"))
++		message_max_size = common::integer_cast<size_t>(pa);
+ 	if (const char *pa = cmd.get("--" CRYPTONOTE_NAME "d-authorization")) {
+ 		bytecoind_authorization         = common::base64::encode(BinaryArray(pa, pa + strlen(pa)));
+ 		bytecoind_authorization_private = bytecoind_authorization;
+diff -ruN a/src/Core/Config.hpp b/src/Core/Config.hpp
+--- a/src/Core/Config.hpp	2026-12-02 07:48:11.367650883 +0000
++++ b/src/Core/Config.hpp	2026-12-02 07:47:35.000000000 +0000
+@@ -71,6 +71,10 @@
+ 	// This affects DB transaction size. TODO - sum size of blocks instead
+ 
+ 	std::string walletd_authorization;
++	// p3 wallet policy for encrypted messages (not consensus): minimum total fee of a transaction with a message,
++	// in atomic units (100 BCN by community decision of 30.11.2026), and maximum message length in bytes
++	uint64_t message_min_fee  = 10000000000;
++	size_t message_max_size   = 4096;
+ 	uint16_t walletd_bind_port;
+ 	std::string walletd_bind_ip;
+ 
+diff -ruN a/src/Core/TransactionBuilder.cpp b/src/Core/TransactionBuilder.cpp
+--- a/src/Core/TransactionBuilder.cpp	2026-12-02 07:48:11.366965494 +0000
++++ b/src/Core/TransactionBuilder.cpp	2026-12-02 07:47:30.000000000 +0000
+@@ -422,7 +422,8 @@
+ 		    std::numeric_limits<Amount>::max() / tx_size / 2)  // *2 to take into account + dust_threshold :)
+ 			throw json_rpc::Error(json_rpc::INVALID_PARAMS,
+ 			    "'fee_per_byte' is too large for transaction of size " + common::to_string(tx_size));
+-		Amount size_fee = fee_per_byte * tx_size;
++		// p3: bytes of encrypted messages and caller extra are paid too; m_min_fee is a policy floor (message fee)
++		Amount size_fee = std::max(fee_per_byte * (tx_size + m_extra_size), m_min_fee);
+ 		if (tx_size > max_transaction_size) {
+ 			fee = ((size_fee + dust_threshold - 1) / dust_threshold) * dust_threshold;
+ 			return_coins_to_index(&pretty_coins, &non_pretty_coins, &dust_coins);
+diff -ruN a/src/Core/TransactionBuilder.hpp b/src/Core/TransactionBuilder.hpp
+--- a/src/Core/TransactionBuilder.hpp	2026-12-02 07:48:11.367194209 +0000
++++ b/src/Core/TransactionBuilder.hpp	2026-12-02 07:47:33.000000000 +0000
+@@ -94,6 +94,8 @@
+ 	    Amount total_amount, size_t total_outputs, Amount fee_per_byte, std::string optimization_level, Amount *change,
+ 	    Amount *receiver_fee);
+ 	const std::vector<Amount> &get_ra_amounts() const { return m_ra_amounts; }
++	Amount m_min_fee    = 0;  // p3: total fee is never below this (minimum fee for transactions with messages)
++	size_t m_extra_size = 0;  // p3: bytes not counted by get_maximum_tx_size_amethyst (messages, caller extra)
+ };
+ 
+ }  // namespace cn
+diff -ruN a/src/Core/WalletNode.cpp b/src/Core/WalletNode.cpp
+--- a/src/Core/WalletNode.cpp	2026-12-02 07:48:11.366695812 +0000
++++ b/src/Core/WalletNode.cpp	2026-12-02 07:47:54.000000000 +0000
+@@ -552,6 +552,10 @@
+ 			if (!is_amethyst)
+ 				throw json_rpc::Error(
+ 				    json_rpc::INVALID_PARAMS, "You cannot send secret messages before amethyst upgrade");
++			if (tr.message.size() > m_config.message_max_size)  // p3 wallet policy
++				throw json_rpc::Error(json_rpc::INVALID_PARAMS,
++				    "Message is " + common::to_string(tr.message.size()) + " bytes, longer than " +
++				        common::to_string(m_config.message_max_size) + " allowed by walletd --message-max-size");
+ 			if (!combined_messages[addr].empty())
+ 				throw json_rpc::Error(json_rpc::INVALID_PARAMS,
+ 				    "Transaction with several encrypted messages to the same address is not supported.");
+@@ -571,9 +575,11 @@
+ 	}
+ 	if (combined_outputs.empty() && combined_messages.empty())
+ 		throw json_rpc::Error(json_rpc::INVALID_PARAMS, "Transaction without transfers not supported");
+-	const std::string optimization = request.transaction.unlock_block_or_timestamp == 0
+-	                                     ? request.optimization
+-	                                     : "minimal";  // Do not lock excess coins :)
++	// Do not lock excess coins :) p3: messages also default to "minimal", or consolidation makes them 4x larger
++	const std::string optimization =
++	    request.transaction.unlock_block_or_timestamp != 0
++	        ? "minimal"
++	        : (request.optimization.empty() && !combined_messages.empty()) ? "minimal" : request.optimization;
+ 	Amount change       = 0;
+ 	Amount receiver_fee = 0;
+ 	std::vector<api::Output> unspents;
+@@ -592,6 +598,10 @@
+ 		    &unspents, &total_unspents, std::string{}, confirmed_height, sum_positive_transfers_2x);
+ 	}
+ 	UnspentSelector selector(m_log.get_logger(), m_currency, std::move(unspents));
++	// p3: fee also covers message and caller extra bytes; transactions with messages pay at least message_min_fee
++	selector.m_extra_size = m_currency.get_recommended_max_transaction_size() - max_transaction_size;
++	if (!combined_messages.empty())
++		selector.m_min_fee = m_config.message_min_fee;
+ 	// First we select just outputs with sum = 2x requires sum
+ 	try {
+ 		selector.select_optimal_outputs(max_transaction_size, good_anonymity, min_anonymity, sum_positive_transfers,
+@@ -713,7 +723,8 @@
+ 	check_wallet_open();
+ 	api::Transaction ptx;
+ 	if (!get_wallet_state().api_get_transaction(request.transaction_hash, true, nullptr, &ptx))
+-		throw json_rpc::Error(json_rpc::INTERNAL_ERROR, "Created trsnsaction cannot be parsed");
++		throw json_rpc::Error(json_rpc::INTERNAL_ERROR,
++		    "Transaction not found in this wallet");  // p3: was misspelled "Created trsnsaction cannot be parsed"
+ 	if (!request.address.empty() && !request.addresses.empty())
+ 		throw json_rpc::Error(json_rpc::INVALID_PARAMS,
+ 		    "You cannot specify both 'address' and 'addresses'. Also, 'addresses' field is deprecated");
+diff -ruN a/src/main_walletd.cpp b/src/main_walletd.cpp
+--- a/src/main_walletd.cpp	2026-12-02 07:48:11.367846983 +0000
++++ b/src/main_walletd.cpp	2026-12-02 07:48:14.000000000 +0000
+@@ -55,6 +55,8 @@
+   --secrets-via-api                     Allow getting secrets using 'get_wallet_info' json RPC method.
+   --launch-after-command                Launch daemon in case of using --create-wallet, --set-password, and --import-view-key flags.
+   --walletd-bind-address=<ip:port>      IP and port for walletd RPC API [default: 127.0.0.1:8070].
++  --message-min-fee=<atomic>            Minimum total fee of a transaction with an encrypted message [default: 10000000000 = 100 BCN].
++  --message-max-size=<bytes>            Maximum length of one encrypted message [default: 4096].
+   --data-folder=<folder-path>           Folder for wallet cache, blockchain, logs and peer DB [default: %appdata%/bytecoin].
+   --bytecoind-remote-address=<address>  Connect to remote bytecoind suppressing running built-in daemon.
+                                         Use <ip:port> or http://<ip:port> format to connect to a daemon via HTTP.

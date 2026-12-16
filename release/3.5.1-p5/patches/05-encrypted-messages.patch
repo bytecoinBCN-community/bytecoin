@@ -1,0 +1,21 @@
+--- a/src/Core/TransactionBuilder.cpp
++++ b/src/Core/TransactionBuilder.cpp
+@@ -121,7 +121,7 @@
+ }
+ 
+ void TransactionBuilder::add_message(const AccountAddress &to, const std::string &message) {
+-	//	m_message_descs.push_back(MessageDesc{to, message});
++	m_message_descs.push_back(MessageDesc{to, message});
+ }
+ 
+ static bool APIOutputLessStackIndex(const api::Output &a, const api::Output &b) {
+--- a/src/Core/WalletState.cpp
++++ b/src/Core/WalletState.cpp
+@@ -592,6 +592,7 @@
+ 			if (transfer.address.empty())
+ 				transfer.address = m_currency.account_address_as_string(address);
+ 			transfer.message += TransactionBuilder::decrypt_message_chunk(em.message, output_shared_secret);
++			our_outputs = true;  // message-only transfer must be kept too
+ 			continue;
+ 		}
+ 		if (!our_inputs)

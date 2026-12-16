@@ -1,0 +1,55 @@
+# Reproducible Windows x64 cross-build (mingw-w64) of bytecoin 3.5.1-p5: bytecoind.exe, walletd.exe, minerd.exe,
+# bcn-escrow.exe. Source tree: mktree.sh. Based on bcn-p2p/walletd-escrow/Dockerfile.win (test build), now pinned:
+#   - Ubuntu 24.04 image by digest, all packages and the OpenSSL source package from one snapshot date;
+#   - SOURCE_DATE_EPOCH (OpenSSL build info), -ffile-prefix-map, no PE link timestamp (--no-insert-timestamp).
+#
+#   docker build --no-cache -f Dockerfile.win64 -t bytecoin:p5-win64 BUILD
+FROM ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852 AS build
+ARG SNAPSHOT=20261201T000000Z
+ENV SOURCE_DATE_EPOCH=1764547200 DEBIAN_FRONTEND=noninteractive TZ=UTC LC_ALL=C
+ARG APTX="-o Acquire::https::Verify-Peer=false -o Acquire::https::Verify-Host=false"
+RUN apt-get ${APTX} update --snapshot ${SNAPSHOT} \
+    && apt-get ${APTX} install -y --no-install-recommends --snapshot ${SNAPSHOT} \
+       mingw-w64 g++-mingw-w64-x86-64-posix cmake make perl dpkg-dev libboost-dev \
+    && dpkg-query -W -f '${Package} ${Version}\n' | sort > /packages.txt
+# OpenSSL from Ubuntu's own source package (same snapshot), static, for mingw64
+# (up to p4 this used "apt-get source --snapshot", which takes the source package from the live archive, not from the
+# snapshot; now the snapshot address and the version are explicit, so a different version stops the build)
+WORKDIR /tmp/ossl
+ARG OSSL_SNAPSHOT=20261216T000000Z
+ARG OSSL_VERSION=3.0.13-0ubuntu3.18
+RUN rm -rf /var/lib/apt/lists/* /etc/apt/sources.list.d/* \
+    && echo "deb-src [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg snapshot=no] https://snapshot.ubuntu.com/ubuntu/${OSSL_SNAPSHOT} noble-updates main" > /etc/apt/sources.list.d/ossl.list \
+    && apt-get ${APTX} update && apt-get ${APTX} source openssl=${OSSL_VERSION} && rm -rf /var/lib/apt/lists/* \
+    && ls -1 *.dsc >> /packages.txt \
+    && cd openssl-*/ && ./Configure mingw64 no-shared no-tests no-asm -Dsecure_getenv=getenv \
+       --cross-compile-prefix=x86_64-w64-mingw32- --prefix=/opt/ossl --libdir=lib \
+       -O2 -ffile-prefix-map=/tmp/ossl=. \
+    && make -j4 build_libs && make install_dev \
+    && mkdir -p /src/openssl && cp -r /opt/ossl/include /src/openssl/ && cp /opt/ossl/lib/libssl.a /opt/ossl/lib/libcrypto.a /src/openssl/ \
+    && cd / && rm -rf /tmp/ossl
+# header-only boost in its own folder, so host /usr/include is not on the mingw include path
+RUN mkdir -p /src/boost && cp -r /usr/include/boost /src/boost/boost
+COPY lmdb /src/lmdb
+COPY bytecoin /src/bytecoin
+WORKDIR /src/bytecoin
+# mingw headers are lower case
+RUN grep -rlE '#include <(Windows|Wincrypt|WinSock2|Winsock2|Ws2tcpip|WS2tcpip|ShlObj|Shlobj|MSWSock|Mswsock|Iphlpapi|Psapi|ShellAPI|Shellapi|WinError|Winerror)\.h>' src vendor \
+    | sort | xargs -r sed -i -E 's/#include <(Windows|Wincrypt|WinSock2|Winsock2|Ws2tcpip|WS2tcpip|ShlObj|Shlobj|MSWSock|Mswsock|Iphlpapi|Psapi|ShellAPI|Shellapi|WinError|Winerror)\.h>/#include <\L\1.h>/'
+RUN sed -i -e 's|add_compile_options(/we4715)|add_compile_options(-maes -fno-strict-aliasing -Werror=return-type)|' -e 's/-Ot/-O2/g' -e 's/setupapi\.lib/setupapi/' -e 's/_WIN32_WINNT=0x0501/_WIN32_WINNT=0x0601/' CMakeLists.txt \
+    && sed -i 's/^link_libraries(bytecoin-crypto bytecoin-core)$/link_libraries(bytecoin-crypto bytecoin-core)\nif(MINGW)\n    link_libraries(ssl crypto ws2_32 wsock32 crypt32 ntdll setupapi bcrypt -static)\nendif()/' CMakeLists.txt \
+    && sed -i 's/find_package(Boost 1.65)/set(Boost_FOUND OFF)/' CMakeLists.txt
+ARG JOBS=3
+RUN mkdir -p build-win && cd build-win \
+    && cmake .. -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc-posix \
+       -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++-posix -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres \
+       -DCMAKE_BUILD_TYPE=Release \
+       -DCMAKE_C_FLAGS="-ffile-prefix-map=/src=." -DCMAKE_CXX_FLAGS="-ffile-prefix-map=/src=." \
+       -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-insert-timestamp" \
+    && make -j${JOBS} bytecoind walletd minerd bcn-escrow \
+    && x86_64-w64-mingw32-strip ../bin/bytecoind.exe ../bin/walletd.exe ../bin/minerd.exe ../bin/bcn-escrow.exe \
+    && mkdir /out && cp ../bin/bytecoind.exe ../bin/walletd.exe ../bin/minerd.exe ../bin/bcn-escrow.exe /packages.txt /out/ \
+    && cd /out && sha256sum bytecoind.exe walletd.exe minerd.exe bcn-escrow.exe > SHA256SUMS
+
+FROM scratch
+COPY --from=build /out /out

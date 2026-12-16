@@ -1,3 +1,9 @@
+# Bytecoin 3.5.1-p5 (community maintenance build)
+
+**This is an independent community build. It is not affiliated with the Bytecoin founders or bcndev and does not speak for them.** The code is bcndev v3.5.1 plus the patches in `release/3.5.1-p5/patches`; the consensus rules are unchanged. Licence: LGPL-3.0. How it is built and checked: [`release/3.5.1-p5/README.md`](release/3.5.1-p5/README.md). The upstream README follows.
+
+---
+
 # Bytecoin
 
 [![Build Status](https://dev.azure.com/bcndev/bytecoin/_apis/build/status/bytecoin-daemons?branchName=releases/3.5.1)](https://dev.azure.com/bcndev/bytecoin/_build/latest?definitionId=1&branchName=releases/3.5.1)

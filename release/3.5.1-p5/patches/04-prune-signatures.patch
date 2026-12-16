@@ -1,0 +1,651 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bytecoin Community <community@localhost>
+Date: Mon, 9 Nov 2026 12:00:00 +0000
+Subject: [PATCH] Prune ring signatures below last hard checkpoint
+
+Main chain blocks below the last hard checkpoint are never reorganized and
+their signatures are never checked (BlockChainState::redo_block). Ring
+signatures are about 55% of block bytes (8 GB of a 27.5 GB database at
+height 3.66M), so a node can keep these blocks without them.
+
+- New storage record b<bid>p (PrunedBlock): block template with coinbase and
+  transaction hashes, transaction prefixes, full transaction sizes and, for
+  amethyst transactions, hash of signatures, so their hash stays verifiable.
+  Pruning checks that each transaction hash can be restored before deleting
+  the full block.
+- --prune-below-checkpoint: prune up to prune_blocks_per_commit (20000)
+  blocks on every DB commit, once tip is past the last hard checkpoint.
+- --prune-blockchain: prune existing database now, then exit. Compact the
+  database file afterwards with --backup-blockchain (MDB_CP_COMPACT).
+- get_block() and get_transaction() keep returning full data only (false for
+  pruned). New get_block_prefixes() and get_transaction_prefix() work for
+  both and are used by sync_blocks, sync_blocks static export, get_raw_block,
+  get_raw_transaction (empty signatures for pruned) and sendproof checks.
+- P2P: a pruned node asked for a pruned block does not reply; the peer's
+  download timer disconnects without ban. Replying with missed_ids makes
+  unpatched peers ban it, and disconnecting made an unpatched peer
+  reconnect and request chain 552 times in 4 minutes.
+- --export-blocks reports a pruned block instead of a generic failure.
+- Open LMDB with MDB_NORDAHEAD. The database is much larger than RAM of a
+  typical node; with readahead a compact copy on a 7 GB RAM machine read
+  23 GB for every 21 MB written.
+
+Wallets (walletd) sync from pruned nodes unchanged, they use prefixes only.
+A pruned node cannot serve blocks below the checkpoint to syncing peers.
+---
+ src/Core/BlockChain.cpp               | 201 ++++++++++++++++++++++++++++++++++++++++----
+ src/Core/BlockChain.hpp               | 12 ++++++++++++
+ src/Core/BlockChainFileFormat.cpp     | 8 +++++++-
+ src/Core/BlockChainState.cpp          | 17 +++++------------
+ src/Core/Config.cpp                   | 1 +
+ src/Core/Config.hpp                   | 2 ++
+ src/Core/Node.cpp                     | 98 ++++++++++++++++++++++++++++++++++++++++--------------------
+ src/Core/Node_P2PProtocolBytecoin.cpp | 9 +++++++++
+ src/main_bytecoind.cpp                | 23 +++++++++++++++++++++++
+ src/platform/DBlmdb.cpp               | 4 +++-
+ 10 files changed, 319 insertions(+), 56 deletions(-)
+
+diff --git a/src/Core/BlockChain.cpp b/src/Core/BlockChain.cpp
+--- a/src/Core/BlockChain.cpp
++++ b/src/Core/BlockChain.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "BlockChain.hpp"
+ 
++#include <algorithm>
+ #include <iostream>
+ #include "Config.hpp"
+ #include "CryptoNoteTools.hpp"
+@@ -25,6 +26,8 @@
+ // We use suffixes so all keys related to the same block are close to each other in DB
+ static const std::string BLOCK_PREFIX             = "b";
+ static const std::string BLOCK_SUFFIX             = "b";
++static const std::string PRUNED_BLOCK_SUFFIX      = "p";  // block without ring signatures, see PrunedBlock
++static const std::string PRUNED_HEIGHT_KEY        = "$pruned_height";
+ static const std::string HEADER_PREFIX            = "b";
+ static const std::string HEADER_SUFFIX            = "h";
+ static const std::string TRANSACTION_PREFIX       = "t";
+@@ -162,6 +165,8 @@
+ void BlockChain::db_commit() {
+ 	m_log(logging::INFO) << "BlockChain::db_commit started... tip_height=" << m_tip_height
+ 	                     << " m_header_cache.size=" << m_header_cache.size();
++	if (m_config.prune_below_checkpoint)
++		prune_blocks(m_config.prune_blocks_per_commit);
+ 	m_db.commit_db_txn();
+ 	m_header_cache.clear();  // Most simple cache policy ever
+ 	m_archive.db_commit();
+@@ -458,6 +463,33 @@
+ }
+ }  // namespace seria
+ 
++namespace cn {
++// Block stored without ring signatures. Only for main chain blocks below the last hard checkpoint,
++// where signatures are not checked anyway. Block header (with coinbase and transaction hashes) is kept as is.
++struct PrunedBlock {
++	BinaryArray block;                    // BlockTemplate, same bytes as RawBlock::block
++	std::vector<BinaryArray> prefixes;    // TransactionPrefix of each non-coinbase transaction
++	std::vector<size_t> binary_sizes;     // size of each full transaction, with signatures
++	std::vector<Hash> amethyst_sig_hashes;  // hash of signatures, for amethyst transactions only, in order
++};
++}  // namespace cn
++
++namespace seria {
++void ser_members(PrunedBlock &v, ISeria &s) {
++	seria_kv("block", v.block, s);
++	seria_kv("prefixes", v.prefixes, s);
++	seria_kv("binary_sizes", v.binary_sizes, s);
++	seria_kv("amethyst_sig_hashes", v.amethyst_sig_hashes, s);
++}
++}  // namespace seria
++
++static std::string full_block_key(const Hash &bid) {
++	return BLOCK_PREFIX + platform::DB::to_binary_key(bid.data, sizeof(bid.data)) + BLOCK_SUFFIX;
++}
++static std::string pruned_block_key(const Hash &bid) {
++	return BLOCK_PREFIX + platform::DB::to_binary_key(bid.data, sizeof(bid.data)) + PRUNED_BLOCK_SUFFIX;
++}
++
+ bool BlockChain::has_transaction(const Hash &tid) const {
+ 	DB::Value value;
+ 	auto txkey = TRANSACTION_PREFIX + DB::to_binary_key(tid.data, sizeof(tid.data));
+@@ -474,8 +506,19 @@
+ 	seria::from_binary(tpos, ba);
+ 	Hash bid = read_chain(tpos.height);
+ 	DB::Value block_val;
++	if (!m_db.get(full_block_key(bid), block_val)) {
++		// Pruned block. Offsets in tpos point into the former full block and are not used.
++		invariant(is_block_pruned(bid), "block must be there if transaction is there");
++		if (tpos.index != 0)
++			return false;  // Signatures were pruned, full transaction cannot be restored
++		BlockTemplate header;
++		invariant(get_block_prefixes(bid, &header, nullptr, nullptr), "");
++		*binary_tx      = seria::to_binary(header.base_transaction);  // coinbase has no signatures
++		*block_hash     = bid;
++		*block_height   = tpos.height;
++		*index_in_block = tpos.index;
++		return true;
++	}
+-	auto key = BLOCK_PREFIX + DB::to_binary_key(bid.data, sizeof(bid.data)) + BLOCK_SUFFIX;
+-	invariant(m_db.get(key, block_val), "block must be there if transaction is there");
+ 	invariant(tpos.offset + tpos.size <= block_val.size(), "Transaction offset corrupted");
+ 	*block_hash     = bid;
+ 	*block_height   = tpos.height;
+@@ -555,10 +598,160 @@
+ 
+ bool BlockChain::has_block(const Hash &bid) const {
+ 	platform::DB::Value ms;
++	if (m_db.get(full_block_key(bid), ms))
++		return true;
++	return is_block_pruned(bid);  // so that we never store again full block we have pruned
++}
++
++bool BlockChain::is_block_pruned(const Hash &bid) const {
++	platform::DB::Value ms;
++	return m_db.get(pruned_block_key(bid), ms);
++}
++
++bool BlockChain::get_block_prefixes(const Hash &bid, BlockTemplate *header,
++    std::vector<TransactionPrefix> *transactions, std::vector<size_t> *binary_sizes) const {
++	RawBlock raw_block;
++	if (get_block(bid, &raw_block)) {
++		Block block(raw_block);
++		if (header)
++			*header = std::move(block.header);
++		if (transactions) {
++			transactions->clear();
++			transactions->reserve(block.transactions.size());
++			for (auto &&tx : block.transactions)
++				transactions->push_back(std::move(static_cast<TransactionPrefix &>(tx)));
++		}
++		if (binary_sizes) {
++			binary_sizes->clear();
++			for (const auto &binary_tx : raw_block.transactions)
++				binary_sizes->push_back(binary_tx.size());
++		}
++		return true;
++	}
++	BinaryArray ba;
++	if (!m_db.get(pruned_block_key(bid), ba))
++		return false;
++	PrunedBlock pruned;
++	seria::from_binary(pruned, ba);
++	if (header)
++		seria::from_binary(*header, pruned.block);
++	if (transactions) {
++		transactions->clear();
++		transactions->resize(pruned.prefixes.size());
++		for (size_t i = 0; i != pruned.prefixes.size(); ++i)
++			seria::from_binary(transactions->at(i), pruned.prefixes.at(i));
++	}
++	if (binary_sizes)
++		*binary_sizes = std::move(pruned.binary_sizes);
++	return true;
++}
++
++bool BlockChain::get_transaction_prefix(const Hash &tid, TransactionPrefix *tx, size_t *binary_size,
++    Height *block_height, Hash *block_hash, size_t *index_in_block) const {
++	BinaryArray binary_tx;
++	if (get_transaction(tid, &binary_tx, block_height, block_hash, index_in_block)) {
++		Transaction full_tx;
++		seria::from_binary(full_tx, binary_tx);
++		*tx          = std::move(static_cast<TransactionPrefix &>(full_tx));
++		*binary_size = binary_tx.size();
++		return true;
++	}
++	auto txkey = TRANSACTION_PREFIX + DB::to_binary_key(tid.data, sizeof(tid.data));
++	BinaryArray ba;
++	if (!m_db.get(txkey, ba))
++		return false;
++	APITransactionPos tpos;
++	seria::from_binary(tpos, ba);
++	const Hash bid = read_chain(tpos.height);
++	invariant(tpos.index != 0, "coinbase transaction is always returned by get_transaction");
++	BlockTemplate header;
++	std::vector<TransactionPrefix> transactions;
++	std::vector<size_t> binary_sizes;
++	invariant(get_block_prefixes(bid, &header, &transactions, &binary_sizes), "block must be there");
++	invariant(tpos.index - 1 < transactions.size() && header.transaction_hashes.at(tpos.index - 1) == tid,
++	    "Transaction index corrupted");
++	*tx             = std::move(transactions.at(tpos.index - 1));
++	*binary_size    = binary_sizes.at(tpos.index - 1);
++	*block_height   = tpos.height;
++	*block_hash     = bid;
++	*index_in_block = tpos.index;
++	return true;
++}
++
++Height BlockChain::get_pruned_height() const {
++	BinaryArray ba;
++	if (!m_db.get(PRUNED_HEIGHT_KEY, ba))
++		return 0;
++	Height height = 0;
++	seria::from_binary(height, ba);
++	return height;
++}
++
++bool BlockChain::prune_block(Height height) {
++	const Hash bid = read_chain(height);
++	BinaryArray block_data;
++	if (!m_db.get(full_block_key(bid), block_data))
+-	auto key = BLOCK_PREFIX + DB::to_binary_key(bid.data, sizeof(bid.data)) + BLOCK_SUFFIX;
+-	if (!m_db.get(key, ms))
+ 		return false;
++	RawBlock raw_block;
++	seria::from_binary(raw_block, block_data);
++	BlockTemplate header;
++	seria::from_binary(header, raw_block.block);
++	invariant(header.transaction_hashes.size() == raw_block.transactions.size(), "");
++	PrunedBlock pruned;
++	pruned.prefixes.reserve(raw_block.transactions.size());
++	pruned.binary_sizes.reserve(raw_block.transactions.size());
++	for (size_t tx_index = 0; tx_index != raw_block.transactions.size(); ++tx_index) {
++		const BinaryArray &binary_tx = raw_block.transactions.at(tx_index);
++		Transaction tx;
++		seria::from_binary(tx, binary_tx);
++		invariant(get_transaction_hash(tx) == header.transaction_hashes.at(tx_index), "Transaction hash mismatch");
++		// Binary transaction is binary prefix followed by binary signatures
++		const BinaryArray binary_sigs = seria::to_binary(tx.signatures, static_cast<const TransactionPrefix &>(tx));
++		const auto prefix_size        = binary_tx.size() - binary_sigs.size();
++		invariant(binary_sigs.size() <= binary_tx.size() &&
++		              std::equal(binary_sigs.begin(), binary_sigs.end(), binary_tx.begin() + prefix_size),
++		    "Transaction signatures are not at the end of transaction");
++		BinaryArray prefix(binary_tx.begin(), binary_tx.begin() + prefix_size);
++		TransactionPrefix check_prefix;
++		seria::from_binary(check_prefix, prefix);  // throws if prefix boundary is wrong
++		if (tx.version >= m_currency.amethyst_transaction_version) {
++			// Amethyst transaction hash stays verifiable: hash(prefix_hash, sig_hash)
++			const Hash sig_hash = crypto::cn_fast_hash(binary_sigs.data(), binary_sigs.size());
++			const std::pair<Hash, Hash> ha{get_transaction_prefix_hash(check_prefix), sig_hash};
++			const BinaryArray ha_ba = seria::to_binary(ha);
++			invariant(crypto::cn_fast_hash(ha_ba.data(), ha_ba.size()) == header.transaction_hashes.at(tx_index),
++			    "Amethyst transaction hash cannot be restored from prefix and signatures hash");
++			pruned.amethyst_sig_hashes.push_back(sig_hash);
++		}
++		pruned.binary_sizes.push_back(binary_tx.size());
++		pruned.prefixes.push_back(std::move(prefix));
++	}
++	pruned.block = std::move(raw_block.block);
++	m_db.put(pruned_block_key(bid), seria::to_binary(pruned), false);
++	m_db.del(full_block_key(bid), true);
+ 	return true;
++}
++
++size_t BlockChain::prune_blocks(size_t max_count) {
++	const Height checkpoint_height = m_currency.last_hard_checkpoint().height;
++	// We prune only after we passed the checkpoint, so main chain below it can never be reorganized
++	if (m_tip_height == Height(-1) || m_tip_height < checkpoint_height || !m_internal_import_chain.empty())
++		return 0;
++	Height height = get_pruned_height();
++	size_t count  = 0;
++	size_t pruned = 0;
++	while (count < max_count && height + 1 < checkpoint_height) {
++		height += 1;  // Genesis is never pruned
++		if (prune_block(height))
++			pruned += 1;
++		count += 1;
++	}
++	if (count != 0) {
++		m_db.put(PRUNED_HEIGHT_KEY, seria::to_binary(height), false);
++		m_log(logging::INFO) << "Pruned signatures of " << pruned << " blocks, pruned height=" << height << "/"
++		                     << checkpoint_height - 1;
++	}
++	return count;
+ }
+ 
+ void BlockChain::store_header(const Hash &bid, const api::BlockHeader &header) {
+diff --git a/src/Core/BlockChain.hpp b/src/Core/BlockChain.hpp
+--- a/src/Core/BlockChain.hpp
++++ b/src/Core/BlockChain.hpp
+@@ -95,6 +95,17 @@
+ 	bool get_transaction(
+ 	    const Hash &tid, BinaryArray *binary_tx, Height *block_height, Hash *block_hash, size_t *index_in_block) const;
+ 	bool has_transaction(const Hash &tid) const;
++
++	// Pruned storage. Main chain blocks below the last hard checkpoint can be stored without ring signatures
++	// (--prune-below-checkpoint, --prune-blockchain). get_block() and get_transaction() return false for
++	// pruned blocks and transactions, the methods below work for both full and pruned ones.
++	bool is_block_pruned(const Hash &bid) const;
++	bool get_block_prefixes(const Hash &bid, BlockTemplate *header, std::vector<TransactionPrefix> *transactions,
++	    std::vector<size_t> *binary_sizes) const;  // binary_sizes are sizes of full transactions, with signatures
++	bool get_transaction_prefix(const Hash &tid, TransactionPrefix *tx, size_t *binary_size, Height *block_height,
++	    Hash *block_hash, size_t *index_in_block) const;
++	Height get_pruned_height() const;       // main chain blocks 1..result are pruned, 0 if nothing is pruned
++	size_t prune_blocks(size_t max_count);  // returns number of heights processed, call db_commit() after
+ 	// Modify blockchain state. bytecoin header does not contain enough info for consensus calcs, so we cannot have
+ 	// header chain without block chain
+ 	bool add_block(const PreparedBlock &pb, api::BlockHeader *info, bool just_mined, const std::string &source_address);
+@@ -175,6 +186,7 @@
+ 	api::BlockHeader read_header(const Hash &bid, Height hint = 0) const;
+ 
+ 	void store_block(const Hash &bid, const BinaryArray &block_data);
++	bool prune_block(Height height);  // false if block at height is already pruned
+ 
+ 	// bid->header, header is stored in DB only if previous block is stored
+ 	void store_header(const Hash &bid, const api::BlockHeader &header);
+diff --git a/src/Core/BlockChainFileFormat.cpp b/src/Core/BlockChainFileFormat.cpp
+--- a/src/Core/BlockChainFileFormat.cpp
++++ b/src/Core/BlockChainFileFormat.cpp
+@@ -265,8 +265,14 @@
+ 		Hash bid{};
+ 		BinaryArray block_data;
+ 		RawBlock raw_block;
++		if (!block_chain.get_chain(ha, &bid))
++			throw std::runtime_error("block_chain.get_chain failed");
++		if (!block_chain.get_block(bid, &block_data, &raw_block)) {
++			if (block_chain.is_block_pruned(bid))
++				throw std::runtime_error("Block at height " + std::to_string(ha) +
++				                         " is pruned (stored without signatures), export blocks from a full node");
+-		if (!block_chain.get_chain(ha, &bid) || !block_chain.get_block(bid, &block_data, &raw_block))
+ 			throw std::runtime_error("block_chain.get_block failed");
++		}
+ 		writer.write_block(raw_block);
+ 		if (ha % 10000 == 0)
+ 			std::cout << "Exporting block " << ha << "/" << block_chain.get_tip_height() << std::endl;
+diff --git a/src/Core/BlockChainState.cpp b/src/Core/BlockChainState.cpp
+--- a/src/Core/BlockChainState.cpp
++++ b/src/Core/BlockChainState.cpp
+@@ -1073,18 +1073,11 @@
+ 	api::cnd::SyncBlocks::RawBlockCompact res_block;
+ 	invariant(get_header(bid, &res_block.header), "Block header must be there");
+ 
++	BlockTemplate header;
++	invariant(get_block_prefixes(bid, &header, &res_block.raw_transactions, &res_block.transaction_sizes),
++	    "Block must be there, but it is not there");
++	res_block.base_transaction   = std::move(header.base_transaction);
++	res_block.transaction_hashes = std::move(header.transaction_hashes);
+-	RawBlock rb;
+-	invariant(get_block(bid, &rb), "Block must be there, but it is not there");
+-	Block block(rb);
+-	res_block.base_transaction   = block.header.base_transaction;
+-	res_block.transaction_hashes = block.header.transaction_hashes;
+-	res_block.transaction_sizes.resize(block.transactions.size());
+-	res_block.raw_transactions.resize(block.transactions.size());
+-
+-	for (size_t tx_index = 0; tx_index != block.transactions.size(); ++tx_index) {
+-		res_block.transaction_sizes.at(tx_index) = rb.transactions.at(tx_index).size();
+-		res_block.raw_transactions.at(tx_index)  = std::move(block.transactions.at(tx_index));
+-	}
+ 	invariant(read_block_output_stack_indexes(bid, &res_block.output_stack_indexes),
+ 	    "Invariant dead - bid is in chain but blockchain has no block indexes");
+ 	return res_block;
+diff --git a/src/Core/Config.cpp b/src/Core/Config.cpp
+--- a/src/Core/Config.cpp
++++ b/src/Core/Config.cpp
+@@ -73,6 +73,7 @@
+     , paranoid_checks(cmd.get_bool("--paranoid-checks"))
+     , trusted_public_key(P2P_STAT_TRUSTED_PUBLIC_KEY)
+     , payment_queue_confirmations(720) {
++	prune_below_checkpoint = cmd.get_bool("--prune-below-checkpoint");
+ 	if (net == "test") {
+ 		network_id.data[0] += 1;
+ 		p2p_bind_port += 1000;
+diff --git a/src/Core/Config.hpp b/src/Core/Config.hpp
+--- a/src/Core/Config.hpp
++++ b/src/Core/Config.hpp
+@@ -121,6 +121,8 @@
+ 	std::vector<NetworkAddress> priority_nodes;
+ 	bool exclusive_nodes = false;  // if true, will connect to priority_nodes only
+ 	bool paranoid_checks = false;  // Check every byte of blockchain, even before last checkpoint
++	bool prune_below_checkpoint    = false;  // Store main chain blocks below last hard checkpoint without signatures
++	size_t prune_blocks_per_commit = 20000;  // How many blocks are pruned at most during each DB commit
+ 	PublicKey trusted_public_key{};
+ 
+ 	std::string data_folder;
+diff --git a/src/Core/Node.cpp b/src/Core/Node.cpp
+--- a/src/Core/Node.cpp
++++ b/src/Core/Node.cpp
+@@ -532,32 +532,33 @@
+ 		invariant(
+ 		    m_block_chain.get_header(bhash, &res_block.header), "Block header must be there, but it is not there");
+ 
++		BlockTemplate block_header;
++		std::vector<TransactionPrefix> transactions;
++		std::vector<size_t> binary_sizes;  // works for pruned blocks too, wallets need prefixes only
++		invariant(m_block_chain.get_block_prefixes(bhash, &block_header, &transactions, &binary_sizes),
++		    "Block must be there, but it is not there");
++		res_block.transactions.resize(transactions.size() + 1);
++		res_block.transactions.at(0).hash = get_transaction_hash(block_header.base_transaction);
++		res_block.transactions.at(0).size = seria::binary_size(block_header.base_transaction);
+-		RawBlock rb;
+-		invariant(m_block_chain.get_block(bhash, &rb), "Block must be there, but it is not there");
+-		Block block(rb);
+-		res_block.transactions.resize(block.transactions.size() + 1);
+-		res_block.transactions.at(0).hash = get_transaction_hash(block.header.base_transaction);
+-		res_block.transactions.at(0).size = seria::binary_size(block.header.base_transaction);
+ 		if (req.need_redundant_data) {
++			fill_transaction_info(block_header.base_transaction, &res_block.transactions.at(0), nullptr);
+-			fill_transaction_info(block.header.base_transaction, &res_block.transactions.at(0), nullptr);
+ 			res_block.transactions.at(0).block_height = res_block.header.height;
+ 			res_block.transactions.at(0).block_hash   = bhash;
+ 			res_block.transactions.at(0).coinbase     = true;
+ 			res_block.transactions.at(0).timestamp    = res_block.header.timestamp;
+ 		}
++		res_block.raw_header = std::move(block_header);
++		res_block.raw_transactions.reserve(transactions.size());
++		for (size_t tx_index = 0; tx_index != transactions.size(); ++tx_index) {
+-		res_block.raw_header = std::move(block.header);
+-		res_block.raw_transactions.reserve(block.transactions.size());
+-		for (size_t tx_index = 0; tx_index != block.transactions.size(); ++tx_index) {
+ 			res_block.transactions.at(tx_index + 1).hash = res_block.raw_header.transaction_hashes.at(tx_index);
++			res_block.transactions.at(tx_index + 1).size = binary_sizes.at(tx_index);
+-			res_block.transactions.at(tx_index + 1).size = rb.transactions.at(tx_index).size();
+ 			if (req.need_redundant_data) {
++				fill_transaction_info(transactions.at(tx_index), &res_block.transactions.at(tx_index + 1), nullptr);
+-				fill_transaction_info(
+-				    block.transactions.at(tx_index), &res_block.transactions.at(tx_index + 1), nullptr);
+ 				res_block.transactions.at(tx_index + 1).block_height = res_block.header.height;
+ 				res_block.transactions.at(tx_index + 1).block_hash   = bhash;
+ 				res_block.transactions.at(tx_index + 1).timestamp    = res_block.raw_header.timestamp;
+ 			}
++			res_block.raw_transactions.push_back(std::move(transactions.at(tx_index)));
+-			res_block.raw_transactions.push_back(std::move(block.transactions.at(tx_index)));
+ 		}
+ 		invariant(m_block_chain.read_block_output_stack_indexes(bhash, &res_block.output_stack_indexes),
+ 		    "Invariant dead - bid is in chain but blockchain has no block indexes");
+@@ -651,29 +652,31 @@
+ 		invariant(m_block_chain.get_chain(height_or_depth, &hash), "");  // after fix_height it must always succeed
+ 		invariant(m_block_chain.get_header(hash, &response.block.header), "");
+ 	}
++	BlockTemplate block_header;
++	std::vector<TransactionPrefix> transactions;
++	std::vector<size_t> binary_sizes;  // works for pruned blocks too, raw_transactions are prefixes anyway
++	invariant(m_block_chain.get_block_prefixes(response.block.header.hash, &block_header, &transactions, &binary_sizes),
++	    "Block must be there, but it is not there");
+-	RawBlock rb;
+-	invariant(m_block_chain.get_block(response.block.header.hash, &rb), "Block must be there, but it is not there");
+-	Block block(rb);
+ 
+ 	api::RawBlock &b = response.block;
++	b.transactions.resize(transactions.size() + 1);
++	b.transactions.at(0).hash = get_transaction_hash(block_header.base_transaction);
++	b.transactions.at(0).size = seria::binary_size(block_header.base_transaction);
++	fill_transaction_info(block_header.base_transaction, &b.transactions.at(0), nullptr);
+-	b.transactions.resize(block.transactions.size() + 1);
+-	b.transactions.at(0).hash = get_transaction_hash(block.header.base_transaction);
+-	b.transactions.at(0).size = seria::binary_size(block.header.base_transaction);
+-	fill_transaction_info(block.header.base_transaction, &b.transactions.at(0), nullptr);
+ 	b.transactions.at(0).block_height = b.header.height;
+ 	b.transactions.at(0).block_hash   = b.header.hash;
+ 	b.transactions.at(0).coinbase     = true;
++	b.transactions.at(0).timestamp    = block_header.timestamp;
++	b.raw_header                      = std::move(block_header);
++	b.raw_transactions.reserve(transactions.size());
++	for (size_t tx_index = 0; tx_index != transactions.size(); ++tx_index) {
+-	b.transactions.at(0).timestamp    = block.header.timestamp;
+-	b.raw_header                      = std::move(block.header);
+-	b.raw_transactions.reserve(block.transactions.size());
+-	for (size_t tx_index = 0; tx_index != block.transactions.size(); ++tx_index) {
+ 		b.transactions.at(tx_index + 1).hash = b.raw_header.transaction_hashes.at(tx_index);
++		b.transactions.at(tx_index + 1).size = binary_sizes.at(tx_index);
++		fill_transaction_info(transactions.at(tx_index), &b.transactions.at(tx_index + 1), nullptr);
+-		b.transactions.at(tx_index + 1).size = rb.transactions.at(tx_index).size();
+-		fill_transaction_info(block.transactions.at(tx_index), &b.transactions.at(tx_index + 1), nullptr);
+ 		b.transactions.at(tx_index + 1).block_height = b.header.height;
+ 		b.transactions.at(tx_index + 1).block_hash   = b.header.hash;
+ 		b.transactions.at(tx_index + 1).timestamp    = b.raw_header.timestamp;
++		b.raw_transactions.push_back(std::move(transactions.at(tx_index)));
+-		b.raw_transactions.push_back(std::move(block.transactions.at(tx_index)));
+ 	}
+ 	m_block_chain.read_block_output_stack_indexes(response.block.header.hash, &b.output_stack_indexes);
+ 	// If block not in main chain - stack indexes will be empty
+@@ -725,6 +728,25 @@
+ 		res.signatures           = tx.signatures;
+ 		return true;
+ 	}
++	size_t binary_size = 0;
++	if (m_block_chain.get_transaction_prefix(req.hash, &res.raw_transaction, &binary_size,
++	        &res.transaction.block_height, &res.transaction.block_hash, &index_in_block)) {
++		// Transaction from pruned block, signatures are not stored, res.signatures stays empty
++		api::BlockHeader bh;
++		invariant(m_block_chain.get_header(res.transaction.block_hash, &bh, res.transaction.block_height), "");
++		res.transaction.timestamp = bh.timestamp;
++		res.transaction.size      = binary_size;
++		fill_transaction_info(res.raw_transaction, &res.transaction, &res.mixed_outputs);
++		for (const auto &outputs : res.mixed_outputs) {
++			res.mixed_public_keys.push_back(std::vector<PublicKey>{});
++			for (const auto &output : outputs)
++				res.mixed_public_keys.back().push_back(output.public_key);
++		}
++		res.transaction.coinbase = (index_in_block == 0);
++		res.transaction.hash     = req.hash;
++		res.transaction.fee      = get_tx_fee(res.raw_transaction);
++		return true;
++	}
+ 	throw api::ErrorHash(
+ 	    "Transaction not found in main chain or memory pool. You cannot get transactions from side chains with this method.",
+ 	    req.hash);
+@@ -770,19 +792,19 @@
+ }
+ 
+ void Node::check_sendproof(const SendproofLegacy &sp, api::cnd::CheckSendproof::Response &response) const {
++	TransactionPrefix tx;  // proofs need prefix only, so they work for pruned blocks too
++	size_t binary_size = 0;
++	Height height      = 0;
+-	BinaryArray binary_tx;
+-	Height height = 0;
+ 	Hash block_hash;
+ 	size_t index_in_block = 0;
++	if (!m_block_chain.get_transaction_prefix(
++	        sp.transaction_hash, &tx, &binary_size, &height, &block_hash, &index_in_block)) {
+-	if (!m_block_chain.get_transaction(sp.transaction_hash, &binary_tx, &height, &block_hash, &index_in_block)) {
+ 		throw api::cnd::CheckSendproof::Error(
+ 		    api::cnd::CheckSendproof::PROOF_NOT_IN_MAIN_CHAIN, "Transaction is not in main chain", sp.transaction_hash);
+ 	}
+ 	response.transaction_hash = sp.transaction_hash;
+ 	response.depth            = api::HeightOrDepth(height) - api::HeightOrDepth(m_block_chain.get_tip_height()) - 1;
+ 	response.message          = sp.message;
+-	Transaction tx;
+-	seria::from_binary(tx, binary_tx);
+ 	const Hash message_hash = crypto::cn_fast_hash(sp.message.data(), sp.message.size());
+ 	if (tx.version >= m_block_chain.get_currency().amethyst_transaction_version)
+ 		throw api::cnd::CheckSendproof::Error(api::cnd::CheckSendproof::PROOF_WRONG_SIGNATURE,
+@@ -845,19 +867,19 @@
+ 		check_sendproof(spk, response);
+ 		return;
+ 	}
++	TransactionPrefix tx;  // proofs need prefix only, so they work for pruned blocks too
++	size_t binary_size = 0;
++	Height height      = 0;
+-	BinaryArray binary_tx;
+-	Height height = 0;
+ 	Hash block_hash;
+ 	size_t index_in_block = 0;
++	if (!m_block_chain.get_transaction_prefix(
++	        sp.transaction_hash, &tx, &binary_size, &height, &block_hash, &index_in_block)) {
+-	if (!m_block_chain.get_transaction(sp.transaction_hash, &binary_tx, &height, &block_hash, &index_in_block)) {
+ 		throw api::cnd::CheckSendproof::Error(
+ 		    api::cnd::CheckSendproof::PROOF_NOT_IN_MAIN_CHAIN, "Transaction is not in main chain", sp.transaction_hash);
+ 	}
+ 	response.transaction_hash = sp.transaction_hash;
+ 	response.depth            = api::HeightOrDepth(height) - api::HeightOrDepth(m_block_chain.get_tip_height()) - 1;
+ 	response.message          = sp.message;
+-	Transaction tx;
+-	seria::from_binary(tx, binary_tx);
+ 	if (tx.inputs.empty() || tx.inputs.at(0).type() != typeid(InputKey))
+ 		throw api::cnd::CheckSendproof::Error(api::cnd::CheckSendproof::PROOF_FAILED_TO_PARSE,
+ 		    "Proof object invalid, because references coinbase transactions", sp.transaction_hash);
+diff --git a/src/Core/Node_P2PProtocolBytecoin.cpp b/src/Core/Node_P2PProtocolBytecoin.cpp
+--- a/src/Core/Node_P2PProtocolBytecoin.cpp
++++ b/src/Core/Node_P2PProtocolBytecoin.cpp
+@@ -388,6 +388,15 @@
+ 			msg.blocks.push_back(std::move(raw_block));
+ 			continue;
+ 		}
++		if (m_node->m_block_chain.is_block_pruned(bid)) {
++			// Peer syncs below last hard checkpoint and we have only blocks without signatures.
++			// Replying with missed_ids makes peers ban us ("Stray Transaction Returned"). Disconnecting
++			// makes unpatched peers reconnect immediately and request chain again (measured 552 times in
++			// 4 minutes). So we do not reply: peer's download timer disconnects us without ban after
++			// download_block_timeout and it downloads this block from other nodes.
++			m_node->m_log(logging::TRACE) << "Requested pruned block " << bid << ", not replying to " << get_address();
++			return;
++		}
+ 		msg.missed_ids.push_back(bid);
+ 	}
+ 	for (const auto &tid : req.txs) {
+diff --git a/src/main_bytecoind.cpp b/src/main_bytecoind.cpp
+--- a/src/main_bytecoind.cpp
++++ b/src/main_bytecoind.cpp
+@@ -38,6 +38,8 @@
+   --import-blocks=<folder-path>          Perform import of blockchain from specified folder as blocks.bin and blockindexes.bin, then exit.
+   --export-blocks=<folder-path>          Perform hot export of blockchain into specified folder as blocks.bin and blockindexes.bin, then exit. This overwrites existing files.
+   --archive                              Work as an archive node [default: off].
++  --prune-below-checkpoint               Keep main chain blocks below last hard checkpoint without ring signatures [default: off].
++  --prune-blockchain                     Prune signatures below last hard checkpoint in existing database now, then exit.
+   --paranoid-checks                      Perform consensus checks for blocks in checkpoints range (very slow sync))";
+ 
+ int main(int argc, const char *argv[]) try {
+@@ -112,6 +114,7 @@
+ 	std::string import_blocks;
+ 	if (const char *pa = cmd.get("--import-blocks"))
+ 		import_blocks = platform::normalize_folder(pa);
++	const bool prune_blockchain = cmd.get_bool("--prune-blockchain");
+ 	if (cmd.show_errors())
+ 		return api::BYTECOIND_WRONG_ARGS;
+ 
+@@ -124,6 +127,26 @@
+ 	if (!import_blocks.empty()) {
+ 		LegacyBlockChainReader::import_blockchain2(import_blocks + "/" + config.block_indexes_file_name,
+ 		    import_blocks + "/" + config.blocks_file_name, &block_chain);
++		return 0;
++	}
++	if (prune_blockchain) {
++		const Height checkpoint_height = currency.last_hard_checkpoint().height;
++		if (block_chain.get_tip_height() < checkpoint_height) {
++			std::cout << "Blockchain height " << block_chain.get_tip_height() << " is below last hard checkpoint "
++			          << checkpoint_height << ", nothing can be pruned yet" << std::endl;
++			return 0;
++		}
++		std::cout << "Pruning signatures below height " << checkpoint_height << ", already pruned up to "
++		          << block_chain.get_pruned_height() << std::endl;
++		while (block_chain.prune_blocks(config.prune_blocks_per_commit) != 0) {
++			block_chain.db_commit();
++			std::cout << "Pruned up to height " << block_chain.get_pruned_height() << std::endl;
++		}
++		block_chain.db_commit();
++		std::cout << "Finished. Database file does not shrink by itself, make compact copy with" << std::endl
++		          << "  bytecoind --backup-blockchain=<folder>" << std::endl
++		          << "then replace blockchain folder with <folder>/blockchain and run with --prune-below-checkpoint"
++		          << std::endl;
+ 		return 0;
+ 	}
+ 	//	block_chain.test_undo_everything(1790000);
+diff --git a/src/platform/DBlmdb.cpp b/src/platform/DBlmdb.cpp
+--- a/src/platform/DBlmdb.cpp
++++ b/src/platform/DBlmdb.cpp
+@@ -83,9 +83,11 @@
+ 	//	std::cout << "lmdb libversion=" << mdb_version(nullptr, nullptr, nullptr) << std::endl;
+ 	create_folders_if_necessary(full_path);
+ 	lmdb_check(::mdb_env_open(db_env.handle, platform::expand_path(full_path).c_str(),
++	               MDB_NOMETASYNC | MDB_NORDAHEAD | (open_mode == O_READ_EXISTING ? MDB_RDONLY : 0), 0644),
+-	               MDB_NOMETASYNC | (open_mode == O_READ_EXISTING ? MDB_RDONLY : 0), 0644),
+ 	    "Failed to open database " + full_path + " in mdb_env_open ");
+ 	// MDB_NOMETASYNC - We agree to trade chance of losing 1 last transaction for 2x performance boost
++	// MDB_NORDAHEAD - database (40+ GB) is much larger than RAM of typical node, OS readahead on random
++	// page faults evicts useful pages (measured 23 GB read per 21 MB copied with readahead on)
+ 	resize_and_begin_tx();
+ 	db_dbi = std::make_unique<lmdb::Dbi>(*db_txn);
+ }
+-- 
+2.43.0
+

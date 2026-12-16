@@ -1,0 +1,234 @@
+From 15aa563e1a04fab7f3cb8c84d131739f76af61ca Mon Sep 17 00:00:00 2001
+From: Bytecoin Community <community@localhost>
+Date: Wed, 28 Oct 2026 16:12:31 +0000
+Subject: [PATCH] Build on Ubuntu 24.04 (GCC 13, Boost 1.83, OpenSSL 3)
+
+- Fix JH hash: F8/E8 read byte buffers through uint64* casts (strict aliasing
+  UB). GCC 13 at -O3 dropped the padding stores in Final(), so JH of short
+  inputs was wrong; JH is one of the CryptoNight finalisers, i.e. consensus.
+  Reads now go through memcpy.
+- Build with -fno-strict-aliasing as a safety net for the rest of the
+  type-punning crypto code.
+- Add includes GCC 13 no longer pulls in transitively (stdexcept, limits,
+  memory, algorithm).
+- Replace dead seed nodes with nodes alive in 2026, keeping the old ones;
+  build the default seed list without a ?: over arrays of different length.
+---
+ CMakeLists.txt              |  2 ++
+ src/Core/Config.cpp         |  9 +++++++--
+ src/Core/WalletLegacy.hpp   |  1 +
+ src/CryptoNoteConfig.hpp    |  5 +++--
+ src/common/Math.hpp         |  1 +
+ src/crypto/crypto.hpp       |  1 +
+ src/crypto/jh/jh.c          | 27 ++++++++++++++++++---------
+ src/platform/DBsqlite3.cpp  |  1 +
+ tests/crypto/benchmarks.cpp |  2 ++
+ 9 files changed, 36 insertions(+), 13 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4c8e439..ec0d1e8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -30,6 +30,8 @@ else()
+     # We can build on old Ubuntu 14 with clang by adding next line (does not work with add_compile_options)
+     # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -stdlib=libc++")
+     # Binaries will need sudo apt-get install libc++-dev to run on machines without clang
++    # Consensus code type-puns byte buffers (hash state, CryptoNight scratchpad); never let the optimizer assume otherwise
++    add_compile_options(-fno-strict-aliasing)
+     add_compile_options(-maes -g -Wall -Wextra -Wformat -Wformat-security -Werror=return-type -Wno-unused-parameter)
+     # Security options below, on old Linux replace -fstack-protector-strong with -fstack-protector
+     add_compile_options(-fPIE -fPIC -fstack-protector-strong)
+diff --git a/src/Core/Config.cpp b/src/Core/Config.cpp
+index ba86c9c..f8b1bdc 100644
+--- a/src/Core/Config.cpp
++++ b/src/Core/Config.cpp
+@@ -158,12 +158,17 @@ Config::Config(common::CommandLine &cmd)
+ 		exclusive_nodes = true;
+ 		priority_nodes  = exclusive_nodes_list;
+ 	}
+-	if (seed_nodes.empty() && net != "test")
+-		for (auto &&sn : net == "stage" ? SEED_NODES_STAGENET : SEED_NODES) {
++	if (seed_nodes.empty() && net != "test") {
++		// The two seed lists may differ in length, so they cannot share one ?: expression
++		const std::vector<const char *> default_seeds = net == "stage"
++		    ? std::vector<const char *>(std::begin(SEED_NODES_STAGENET), std::end(SEED_NODES_STAGENET))
++		    : std::vector<const char *>(std::begin(SEED_NODES), std::end(SEED_NODES));
++		for (auto &&sn : default_seeds) {
+ 			NetworkAddress addr;
+ 			common::parse_ip_address_and_port(sn, &addr.ip, &addr.port);
+ 			seed_nodes.push_back(addr);
+ 		}
++	}
+ 	std::sort(seed_nodes.begin(), seed_nodes.end());
+ 	std::sort(priority_nodes.begin(), priority_nodes.end());
+ 
+diff --git a/src/Core/WalletLegacy.hpp b/src/Core/WalletLegacy.hpp
+index c6e54e6..8c045b4 100644
+--- a/src/Core/WalletLegacy.hpp
++++ b/src/Core/WalletLegacy.hpp
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <memory>
+ #include "Wallet.hpp"
+ #include "platform/Files.hpp"
+ 
+diff --git a/src/CryptoNoteConfig.hpp b/src/CryptoNoteConfig.hpp
+index 337f001..be51d61 100644
+--- a/src/CryptoNoteConfig.hpp
++++ b/src/CryptoNoteConfig.hpp
+@@ -146,8 +146,9 @@ constexpr PublicKey CHECKPOINT_PUBLIC_KEYS_STAGENET[] = {
+     common::pfh<PublicKey>("c9b8aa2f09fb81f77c135d1eb23cd7eac5b66c409058d5b53f724a1b887fe70f"),
+     common::pfh<PublicKey>("62020c71bbf2447ee588b28c15430434f2ceac8443c40b6e48b627e437110981")};
+ 
+-const char *const SEED_NODES[] = {
+-    "207.246.127.160:8080", "108.61.174.232:8080", "45.32.156.183:8080", "45.76.29.96:8080"};
++// Nodes alive in 2026 first; the original bcndev seeds are kept in case they come back
++const char *const SEED_NODES[] = {"195.154.106.27:8080", "31.220.87.232:8080", "207.246.127.160:8080",
++    "108.61.174.232:8080", "45.32.156.183:8080", "45.76.29.96:8080"};
+ const char *const SEED_NODES_STAGENET[] = {
+     "207.246.127.160:10080", "108.61.174.232:10080", "45.32.156.183:10080", "45.76.29.96:10080"};
+ // testnet will have no seed nodes
+diff --git a/src/common/Math.hpp b/src/common/Math.hpp
+index 6ba2f99..7628947 100644
+--- a/src/common/Math.hpp
++++ b/src/common/Math.hpp
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <limits>
+ #include <ctype.h>
+ #include <algorithm>
+ #include <string>
+diff --git a/src/crypto/crypto.hpp b/src/crypto/crypto.hpp
+index f92bbb7..02da980 100644
+--- a/src/crypto/crypto.hpp
++++ b/src/crypto/crypto.hpp
+@@ -6,6 +6,7 @@
+ #include <cstddef>
+ #include <limits>
+ #include <mutex>
++#include <stdexcept>
+ #include <type_traits>
+ #include <vector>
+ 
+diff --git a/src/crypto/jh/jh.c b/src/crypto/jh/jh.c
+index a0bd253..c4cb83a 100644
+--- a/src/crypto/jh/jh.c
++++ b/src/crypto/jh/jh.c
+@@ -99,6 +99,15 @@ static HashReturn Update(hashState *state, const BitSequence *data, DataLength d
+ static HashReturn Final(hashState *state, BitSequence *hashval);
+ HashReturn jh_hash(int hashbitlen, const BitSequence *data,DataLength databitlen, BitSequence *hashval);
+ 
++/*Reads 8 bytes as uint64 without breaking strict aliasing: casting the byte buffer to uint64* is UB,
++  and GCC 13 at -O3 then drops the padding stores made in Final(), producing wrong hashes*/
++static inline uint64 load64(const unsigned char *p)
++{
++      uint64 v;
++      memcpy(&v, p, sizeof(v));
++      return v;
++}
++
+ /*swapping bit 2i with bit 2i+1 of 64-bit x*/
+ #define SWAP1(x)   (x) = ((((x) & 0x5555555555555555ULL) << 1) | (((x) & 0xaaaaaaaaaaaaaaaaULL) >> 1));
+ /*swapping bits 4i||4i+1 with bits 4i+2||4i+3 of 64-bit x*/
+@@ -157,49 +166,49 @@ static void E8(hashState *state)
+       for (roundnumber = 0; roundnumber < 42; roundnumber = roundnumber+7) {
+             /*round 7*roundnumber+0: Sbox, MDS and Swapping layers*/
+             for (i = 0; i < 2; i++) {
+-                  SS(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i],((uint64*)E8_bitslice_roundconstant[roundnumber+0])[i],((uint64*)E8_bitslice_roundconstant[roundnumber+0])[i+2] );
++                  SS(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i],load64(E8_bitslice_roundconstant[roundnumber+0] + 8*i),load64(E8_bitslice_roundconstant[roundnumber+0] + 8*(i+2)) );
+                   L(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i]);
+                   SWAP1(state->x[1][i]); SWAP1(state->x[3][i]); SWAP1(state->x[5][i]); SWAP1(state->x[7][i]);
+             }
+ 
+             /*round 7*roundnumber+1: Sbox, MDS and Swapping layers*/
+             for (i = 0; i < 2; i++) {
+-                  SS(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i],((uint64*)E8_bitslice_roundconstant[roundnumber+1])[i],((uint64*)E8_bitslice_roundconstant[roundnumber+1])[i+2] );
++                  SS(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i],load64(E8_bitslice_roundconstant[roundnumber+1] + 8*i),load64(E8_bitslice_roundconstant[roundnumber+1] + 8*(i+2)) );
+                   L(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i]);
+                   SWAP2(state->x[1][i]); SWAP2(state->x[3][i]); SWAP2(state->x[5][i]); SWAP2(state->x[7][i]);
+             }
+ 
+             /*round 7*roundnumber+2: Sbox, MDS and Swapping layers*/
+             for (i = 0; i < 2; i++) {
+-                  SS(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i],((uint64*)E8_bitslice_roundconstant[roundnumber+2])[i],((uint64*)E8_bitslice_roundconstant[roundnumber+2])[i+2] );
++                  SS(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i],load64(E8_bitslice_roundconstant[roundnumber+2] + 8*i),load64(E8_bitslice_roundconstant[roundnumber+2] + 8*(i+2)) );
+                   L(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i]);
+                   SWAP4(state->x[1][i]); SWAP4(state->x[3][i]); SWAP4(state->x[5][i]); SWAP4(state->x[7][i]);
+             }
+ 
+             /*round 7*roundnumber+3: Sbox, MDS and Swapping layers*/
+             for (i = 0; i < 2; i++) {
+-                  SS(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i],((uint64*)E8_bitslice_roundconstant[roundnumber+3])[i],((uint64*)E8_bitslice_roundconstant[roundnumber+3])[i+2] );
++                  SS(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i],load64(E8_bitslice_roundconstant[roundnumber+3] + 8*i),load64(E8_bitslice_roundconstant[roundnumber+3] + 8*(i+2)) );
+                   L(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i]);
+                   SWAP8(state->x[1][i]); SWAP8(state->x[3][i]); SWAP8(state->x[5][i]); SWAP8(state->x[7][i]);
+             }
+ 
+             /*round 7*roundnumber+4: Sbox, MDS and Swapping layers*/
+             for (i = 0; i < 2; i++) {
+-                  SS(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i],((uint64*)E8_bitslice_roundconstant[roundnumber+4])[i],((uint64*)E8_bitslice_roundconstant[roundnumber+4])[i+2] );
++                  SS(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i],load64(E8_bitslice_roundconstant[roundnumber+4] + 8*i),load64(E8_bitslice_roundconstant[roundnumber+4] + 8*(i+2)) );
+                   L(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i]);
+                   SWAP16(state->x[1][i]); SWAP16(state->x[3][i]); SWAP16(state->x[5][i]); SWAP16(state->x[7][i]);
+             }
+ 
+             /*round 7*roundnumber+5: Sbox, MDS and Swapping layers*/
+             for (i = 0; i < 2; i++) {
+-                  SS(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i],((uint64*)E8_bitslice_roundconstant[roundnumber+5])[i],((uint64*)E8_bitslice_roundconstant[roundnumber+5])[i+2] );
++                  SS(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i],load64(E8_bitslice_roundconstant[roundnumber+5] + 8*i),load64(E8_bitslice_roundconstant[roundnumber+5] + 8*(i+2)) );
+                   L(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i]);
+                   SWAP32(state->x[1][i]); SWAP32(state->x[3][i]); SWAP32(state->x[5][i]); SWAP32(state->x[7][i]);
+             }
+ 
+             /*round 7*roundnumber+6: Sbox and MDS layers*/
+             for (i = 0; i < 2; i++) {
+-                  SS(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i],((uint64*)E8_bitslice_roundconstant[roundnumber+6])[i],((uint64*)E8_bitslice_roundconstant[roundnumber+6])[i+2] );
++                  SS(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i],load64(E8_bitslice_roundconstant[roundnumber+6] + 8*i),load64(E8_bitslice_roundconstant[roundnumber+6] + 8*(i+2)) );
+                   L(state->x[0][i],state->x[2][i],state->x[4][i],state->x[6][i],state->x[1][i],state->x[3][i],state->x[5][i],state->x[7][i]);
+             }
+             /*round 7*roundnumber+6: swapping layer*/
+@@ -216,13 +225,13 @@ static void F8(hashState *state)
+       uint64  i;
+ 
+       /*xor the 512-bit message with the fist half of the 1024-bit hash state*/
+-      for (i = 0; i < 8; i++)  state->x[i >> 1][i & 1] ^= ((uint64*)state->buffer)[i];
++      for (i = 0; i < 8; i++)  state->x[i >> 1][i & 1] ^= load64(state->buffer + 8*i);
+ 
+       /*the bijective function E8 */
+       E8(state);
+ 
+       /*xor the 512-bit message with the second half of the 1024-bit hash state*/
+-      for (i = 0; i < 8; i++)  state->x[(8+i) >> 1][(8+i) & 1] ^= ((uint64*)state->buffer)[i];
++      for (i = 0; i < 8; i++)  state->x[(8+i) >> 1][(8+i) & 1] ^= load64(state->buffer + 8*i);
+ }
+ 
+ /*before hashing a message, initialize the hash state as H0 */
+diff --git a/src/platform/DBsqlite3.cpp b/src/platform/DBsqlite3.cpp
+index 3b286de..201f263 100644
+--- a/src/platform/DBsqlite3.cpp
++++ b/src/platform/DBsqlite3.cpp
+@@ -1,6 +1,7 @@
+ // Copyright (c) 2012-2018, The CryptoNote developers, The Bytecoin developers.
+ // Licensed under the GNU Lesser General Public License. See LICENSE for details.
+ 
++#include <limits>
+ #include "DBsqlite3.hpp"
+ #include <iostream>
+ #include "PathTools.hpp"
+diff --git a/tests/crypto/benchmarks.cpp b/tests/crypto/benchmarks.cpp
+index dd32a56..08f3e8b 100644
+--- a/tests/crypto/benchmarks.cpp
++++ b/tests/crypto/benchmarks.cpp
+@@ -1,3 +1,5 @@
++#include <algorithm>
++#include <memory>
+ #include "benchmarks.hpp"
+ #include <chrono>
+ #include <cmath>
+-- 
+2.17.1
+

@@ -1,0 +1,23 @@
+--- a/src/Core/WalletNode.cpp	2026-11-21 14:22:34.295685977 +0000
++++ b/src/Core/WalletNode.cpp	2026-11-21 14:22:34.384903501 +0000
+@@ -518,11 +518,20 @@
+ 	builder.m_transaction.unlock_block_or_timestamp = request.transaction.unlock_block_or_timestamp;
+ 	if (request.transaction.payment_id != Hash{})
+ 		extra::add_payment_id(builder.m_transaction.extra, request.transaction.payment_id);
++	if (!request.transaction.extra.empty()) {  // 0005: caller-supplied extra fields (e.g. hidden layer)
++		if (!extra::is_valid(request.transaction.extra))
++			throw json_rpc::Error(json_rpc::INVALID_PARAMS, "transaction.extra has wrong format");
++		builder.m_transaction.extra.insert(builder.m_transaction.extra.end(), request.transaction.extra.begin(),
++		    request.transaction.extra.end());
++	}
+ 
+ 	Amount sum_positive_transfers = 0;
+ 	std::map<AccountAddress, Amount> combined_outputs;
+ 	std::map<AccountAddress, std::string> combined_messages;
+ 	auto max_transaction_size = m_currency.get_recommended_max_transaction_size();
++	if (request.transaction.extra.size() >= max_transaction_size)  // 0005
++		throw json_rpc::Error(json_rpc::INVALID_PARAMS, "transaction.extra too big, will not fit into transaction.");
++	max_transaction_size -= request.transaction.extra.size();
+ 	for (const auto &tr : request.transaction.transfers) {
+ 		if (tr.amount < 0 || (tr.amount == 0 && tr.message.empty()))
+ 			throw json_rpc::Error(json_rpc::INVALID_PARAMS,

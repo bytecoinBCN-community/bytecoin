@@ -1,0 +1,91 @@
+diff -ruN a/src/Core/Config.cpp b/src/Core/Config.cpp
+--- a/src/Core/Config.cpp	2026-12-02 09:37:57.801875563 +0000
++++ b/src/Core/Config.cpp	2026-12-02 12:35:26.079280519 +0000
+@@ -108,6 +108,12 @@
+ 		message_min_fee = common::integer_cast<uint64_t>(pa);
+ 	if (const char *pa = cmd.get("--message-max-size"))
+ 		message_max_size = common::integer_cast<size_t>(pa);
++	if (const char *pa = cmd.get("--hidden-record-fee"))
++		hidden_record_fee = common::integer_cast<uint64_t>(pa);
++	if (const char *pa = cmd.get("--hidden-record-bytes"))
++		hidden_record_bytes = common::integer_cast<size_t>(pa);
++	if (const char *pa = cmd.get("--hidden-record-fee-per-kb"))
++		hidden_record_fee_per_kb = common::integer_cast<uint64_t>(pa);
+ 	if (const char *pa = cmd.get("--" CRYPTONOTE_NAME "d-authorization")) {
+ 		bytecoind_authorization         = common::base64::encode(BinaryArray(pa, pa + strlen(pa)));
+ 		bytecoind_authorization_private = bytecoind_authorization;
+diff -ruN a/src/Core/Config.hpp b/src/Core/Config.hpp
+--- a/src/Core/Config.hpp	2026-12-02 09:37:57.803098694 +0000
++++ b/src/Core/Config.hpp	2026-12-02 12:35:26.078081884 +0000
+@@ -75,6 +75,12 @@
+ 	// in atomic units (100 BCN by community decision of 30.11.2026), and maximum message length in bytes
+ 	uint64_t message_min_fee  = 10000000000;
+ 	size_t message_max_size   = 4096;
++	// p4 wallet policy for hidden-layer records (extra tag 0x48, see bytecoin-noble/hidden): the carrier pays
++	// hidden_record_fee per record up to hidden_record_bytes, plus hidden_record_fee_per_kb per further started KB
++	// (50 BCN and 25 BCN by community decision of 30.11.2026), the same rule hidden-layer nodes check
++	uint64_t hidden_record_fee        = 5000000000;
++	size_t hidden_record_bytes        = 2048;
++	uint64_t hidden_record_fee_per_kb = 2500000000;
+ 	uint16_t walletd_bind_port;
+ 	std::string walletd_bind_ip;
+ 
+diff -ruN a/src/Core/WalletNode.cpp b/src/Core/WalletNode.cpp
+--- a/src/Core/WalletNode.cpp	2026-12-02 09:37:57.805044886 +0000
++++ b/src/Core/WalletNode.cpp	2026-12-02 12:35:26.106081212 +0000
+@@ -17,6 +17,30 @@
+ 
+ using namespace cn;
+ 
++// p4: minimum carrier fee for hidden-layer records (tag 0x48) in a valid extra; walks fields like extra::is_valid
++static Amount hidden_records_fee(const BinaryArray &extra, const Config &config) {
++	Amount fee = 0;
++	common::MemoryInputStream iss(extra.data(), extra.size());
++	while (!iss.empty()) {
++		int c = iss.read_byte();
++		if (c == extra::Padding::tag)
++			break;
++		if (c == extra::TransactionPublicKey::tag) {
++			PublicKey pk;
++			iss.read(pk.data, sizeof(pk.data));
++			continue;
++		}
++		auto size = iss.read_varint<size_t>();
++		BinaryArray field;
++		iss.read(field, size);
++		if (c == 0x48) {
++			size_t more = size > config.hidden_record_bytes ? size - config.hidden_record_bytes : 0;
++			fee += config.hidden_record_fee + config.hidden_record_fee_per_kb * ((more + 1023) / 1024);
++		}
++	}
++	return fee;
++}
++
+ const WalletNode::HandlersMap WalletNode::m_jsonrpc_handlers = {
+     {api::walletd::GetStatus::method(), json_rpc::make_member_method(&WalletNode::on_get_status)},
+     {api::walletd::GetAddresses::method(), json_rpc::make_member_method(&WalletNode::on_get_addresses)},
+@@ -600,8 +624,9 @@
+ 	UnspentSelector selector(m_log.get_logger(), m_currency, std::move(unspents));
+ 	// p3: fee also covers message and caller extra bytes; transactions with messages pay at least message_min_fee
+ 	selector.m_extra_size = m_currency.get_recommended_max_transaction_size() - max_transaction_size;
+-	if (!combined_messages.empty())
+-		selector.m_min_fee = m_config.message_min_fee;
++	// p4: plus the carrier fee of every hidden-layer record in caller extra
++	selector.m_min_fee = (combined_messages.empty() ? 0 : m_config.message_min_fee) +
++	                     hidden_records_fee(request.transaction.extra, m_config);
+ 	// First we select just outputs with sum = 2x requires sum
+ 	try {
+ 		selector.select_optimal_outputs(max_transaction_size, good_anonymity, min_anonymity, sum_positive_transfers,
+diff -ruN a/src/main_walletd.cpp b/src/main_walletd.cpp
+--- a/src/main_walletd.cpp	2026-12-02 09:37:57.806050657 +0000
++++ b/src/main_walletd.cpp	2026-12-02 12:35:26.107081188 +0000
+@@ -57,6 +57,9 @@
+   --walletd-bind-address=<ip:port>      IP and port for walletd RPC API [default: 127.0.0.1:8070].
+   --message-min-fee=<atomic>            Minimum total fee of a transaction with an encrypted message [default: 10000000000 = 100 BCN].
+   --message-max-size=<bytes>            Maximum length of one encrypted message [default: 4096].
++  --hidden-record-fee=<atomic>          Minimum fee per hidden-layer record (extra tag 0x48) [default: 5000000000 = 50 BCN].
++  --hidden-record-bytes=<bytes>         Record size covered by --hidden-record-fee [default: 2048].
++  --hidden-record-fee-per-kb=<atomic>   Fee per further started KB of a hidden-layer record [default: 2500000000 = 25 BCN].
+   --data-folder=<folder-path>           Folder for wallet cache, blockchain, logs and peer DB [default: %appdata%/bytecoin].
+   --bytecoind-remote-address=<address>  Connect to remote bytecoind suppressing running built-in daemon.
+                                         Use <ip:port> or http://<ip:port> format to connect to a daemon via HTTP.
