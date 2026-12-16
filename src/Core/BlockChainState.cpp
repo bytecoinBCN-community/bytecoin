@@ -1338,28 +1338,50 @@ void BlockChainState::unprocess_input(const InputKey &input) {
 	}
 }
 
-void BlockChainState::spend_output(
-    OutputIndexData &&output, size_t hidden_index, size_t trigger_input_index, size_t level, bool spent) {
-	if (level >= 5)
-		m_log(logging::INFO) << "Sure spent level=" << level << " hi=" << hidden_index;
-	auto key                         = OUTPUT_PREFIX + common::write_varint_sqlite4(hidden_index);
-	bool no_subgroup_check_aftermath = hidden_index == 35654297 || hidden_index == 35655016;
-	if (spent) {
-		invariant(no_subgroup_check_aftermath || output.spent == 0, "");
-		output.spent += 1;
-	} else {
-		invariant(no_subgroup_check_aftermath || output.spent == 1, "");
-		output.spent -= 1;
-	}
-	m_db.put(key, seria::to_binary(output), false);
-	if (spent && output.spent > 1)
-		return;
-	if (!spent && output.spent > 0)
-		return;
-	if (!spent)  // Not the fastest code, but undo is rare
-		std::reverse(output.dins.begin(), output.dins.end());
-	for (auto input_index : output.dins) {
-		if (input_index == trigger_input_index)
+// One spent output can prove others spent, and those more again. The run is followed with an explicit
+// stack instead of recursion, so its depth does not depend on the size of the thread stack. Depth-first
+// order is part of the database format (InputDesc::second) and is kept.
+void BlockChainState::spend_output(OutputIndexData &&first_output, size_t first_hidden_index,
+    size_t first_trigger_input_index, size_t first_level, bool spent) {
+	struct Step {
+		std::vector<size_t> dins;
+		size_t hidden_index;
+		size_t trigger_input_index;
+		size_t next_din;
+	};
+	std::vector<Step> steps;
+	auto enter = [&](OutputIndexData &&output, size_t hidden_index, size_t trigger_input_index) {
+		const size_t level = first_level + steps.size();
+		if (level >= 5)
+			m_log(logging::INFO) << "Sure spent level=" << level << " hi=" << hidden_index;
+		auto key                         = OUTPUT_PREFIX + common::write_varint_sqlite4(hidden_index);
+		bool no_subgroup_check_aftermath = hidden_index == 35654297 || hidden_index == 35655016;
+		if (spent) {
+			invariant(no_subgroup_check_aftermath || output.spent == 0, "");
+			output.spent += 1;
+		} else {
+			invariant(no_subgroup_check_aftermath || output.spent == 1, "");
+			output.spent -= 1;
+		}
+		m_db.put(key, seria::to_binary(output), false);
+		if (spent && output.spent > 1)
+			return;
+		if (!spent && output.spent > 0)
+			return;
+		if (!spent)  // Not the fastest code, but undo is rare
+			std::reverse(output.dins.begin(), output.dins.end());
+		steps.push_back(Step{std::move(output.dins), hidden_index, trigger_input_index, 0});
+	};
+	enter(std::move(first_output), first_hidden_index, first_trigger_input_index);
+	while (!steps.empty()) {
+		Step &step = steps.back();  // not valid after enter()
+		if (step.next_din == step.dins.size()) {
+			steps.pop_back();
+			continue;
+		}
+		const size_t input_index  = step.dins[step.next_din++];
+		const size_t hidden_index = step.hidden_index;
+		if (input_index == step.trigger_input_index)
 			continue;
 		auto din_key = DIN_PREFIX + common::write_varint_sqlite4(input_index);
 		BinaryArray din_ba;
@@ -1391,7 +1413,7 @@ void BlockChainState::spend_output(
 		if (only_index != std::numeric_limits<size_t>::max()) {
 			OutputIndexData unp;
 			invariant(read_hidden_amount_output(only_index, &unp), "");
-			spend_output(std::move(unp), only_index, input_index, level + 1, spent);
+			enter(std::move(unp), only_index, input_index);
 		}
 	}
 }
